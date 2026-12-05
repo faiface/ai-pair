@@ -1,7 +1,7 @@
 // The editor side of the relay connection: a WebSocket server on localhost that forwards tool
 // calls to the controller, and the discovery file that lets relays find it.
 
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
@@ -9,6 +9,11 @@ import {
   BATCH_STATUSES,
   PROTOCOL_VERSION,
   ToolError,
+  handshakeNonce,
+  handshakeProof,
+  isHandshakeNonce,
+  processAlive,
+  proofMatches,
   type Action,
   type Discovery,
   type EditorMessage,
@@ -16,6 +21,7 @@ import {
   type ToolName,
 } from "@ai-pair/protocol"
 import type { Controller } from "./controller"
+import { withinFolder } from "./paths"
 
 export type BridgeOptions = {
   /** Where discovery files live; see `discoveryDir()`. */
@@ -28,13 +34,27 @@ export type BridgeOptions = {
 /** Generous for any report or batch of typing, yet bounded: frames arrive before authentication. */
 export const DEFAULT_MAX_PAYLOAD = 16 * 1024 * 1024
 
+/** A handshake message is tiny: a larger frame before authentication isn't even parsed. */
+const MAX_HANDSHAKE_BYTES = 4096
+
+/** Connections that haven't authenticated yet, at most: more are refused at the upgrade. */
+const MAX_UNAUTHENTICATED = 8
+
+/** How long a rejected relay gets to take its rejection and close before it's cut off. */
+const CLOSING_MS = 1000
+
 export class Bridge {
   private server?: WebSocketServer
   private readonly token = randomBytes(24).toString("hex")
   private port = 0
   private lastFocused = Date.now()
-  /** The relay connection whose agent started the current (or last) session. */
-  private owner: WebSocket | null = null
+  private unauthenticated = 0
+  /**
+   * The relay connection whose agent started a session, and which session: the current one, or the
+   * last one, ended, whose final report it may still collect. A later session, started some other
+   * way (the demo), isn't its.
+   */
+  private owner: { ws: WebSocket; session: number } | null = null
 
   constructor(
     private readonly controller: Controller,
@@ -46,7 +66,17 @@ export class Bridge {
   }
 
   async start(): Promise<void> {
-    const server = new WebSocketServer({ host: "127.0.0.1", port: 0, maxPayload: this.options.maxPayload ?? DEFAULT_MAX_PAYLOAD })
+    const server = new WebSocketServer({
+      host: "127.0.0.1",
+      port: 0,
+      maxPayload: this.options.maxPayload ?? DEFAULT_MAX_PAYLOAD,
+      verifyClient: (info, done) => {
+        // Relays send no Origin; browsers always do, so no web page gets to try the token.
+        if (info.req.headers.origin !== undefined) return done(false, 403, "Forbidden")
+        if (this.unauthenticated >= MAX_UNAUTHENTICATED) return done(false, 503, "Too many connections")
+        done(true)
+      },
+    })
     this.server = server
     await new Promise<void>((resolve, reject) => {
       server.once("listening", resolve)
@@ -55,6 +85,7 @@ export class Bridge {
     const address = server.address()
     this.port = typeof address === "object" && address ? address.port : 0
     server.on("connection", (ws) => this.accept(ws))
+    this.prune()
     this.writeDiscovery()
   }
 
@@ -84,8 +115,44 @@ export class Bridge {
       protocolVersion: PROTOCOL_VERSION,
       lastFocused: this.lastFocused,
     }
-    fs.mkdirSync(this.options.dir, { recursive: true, mode: 0o700 })
-    fs.writeFileSync(this.file, JSON.stringify(discovery), { mode: 0o600 })
+    const dir = this.options.dir
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      // The mode above applies only to a directory it creates.
+      fs.chmodSync(dir, 0o700)
+    } catch {
+      // Not ours to change; the file itself is still private.
+    }
+    // Written aside and renamed into place, so a relay never reads half a file. Not `.json`, so
+    // relays don't read it at all.
+    const temp = path.join(dir, `.${process.pid}-${randomBytes(6).toString("hex")}.tmp`)
+    try {
+      fs.writeFileSync(temp, JSON.stringify(discovery), { mode: 0o600, flag: "wx" })
+      fs.renameSync(temp, this.file)
+    } catch (e) {
+      fs.rmSync(temp, { force: true })
+      throw e
+    }
+  }
+
+  /** Removes the files of windows that are gone without removing theirs, as after a crash. */
+  private prune(): void {
+    const dir = this.options.dir
+    let files: string[] = []
+    try {
+      files = fs.readdirSync(dir)
+    } catch {
+      return
+    }
+    for (const f of files) {
+      const pid = Number(/^(\d+)\.json$/.exec(f)?.[1] ?? /^\.(\d+)-[0-9a-f]+\.tmp$/.exec(f)?.[1] ?? NaN)
+      if (!Number.isSafeInteger(pid) || pid === process.pid || processAlive(pid)) continue
+      try {
+        fs.unlinkSync(path.join(dir, f))
+      } catch {
+        // Another window pruned it first.
+      }
+    }
   }
 
   dispose(): void {
@@ -100,20 +167,41 @@ export class Bridge {
   }
 
   private accept(ws: WebSocket): void {
+    // Upgrades are checked against the limit before they're counted, so a burst may pass it.
+    if (this.unauthenticated >= MAX_UNAUTHENTICATED) {
+      ws.terminate()
+      return
+    }
+    this.unauthenticated++
     let authenticated = false
+    /** Rejected: nothing it sends counts any more, while its connection closes. */
+    let closing = false
+    /** The handshake's nonces, once the relay has said hello. */
+    let challenge: { relay: string; editor: string } | undefined
     const calls = new Map<number, AbortController>()
     const send = (m: EditorMessage) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m))
     }
     const reject = (reason: string) => {
+      if (closing) return
+      closing = true
+      // Closed rather than cut off, so the relay gets the reason; cut off if it doesn't close.
       send({ type: "rejected", reason })
       ws.close()
+      const timer = setTimeout(() => ws.terminate(), CLOSING_MS)
+      ws.once("close", () => clearTimeout(timer))
     }
     const helloTimer = setTimeout(() => ws.terminate(), 5000)
     // Invalid frames and oversized payloads are emitted as socket errors by ws.
     ws.on("error", () => ws.terminate())
 
     ws.on("message", (data) => {
+      if (closing) return
+      if (!authenticated && size(data) > MAX_HANDSHAKE_BYTES) {
+        closing = true
+        ws.terminate()
+        return
+      }
       let value: unknown
       try {
         value = JSON.parse(String(data))
@@ -121,17 +209,30 @@ export class Bridge {
         value = undefined
       }
       if (!authenticated) {
-        // Only a cheap check before the token is: deeper validation would let any local process make us work.
-        if (!hello(value)) {
+        // Only cheap checks before the relay has proved it knows the token: deeper validation
+        // would let any local process make us work.
+        if (!challenge) {
+          if (!object(value) || value.type !== "hello" || typeof value.protocolVersion !== "number") {
+            reject("Invalid pairing message.")
+          } else if (value.protocolVersion !== PROTOCOL_VERSION) {
+            // Before anything else, so a relay of any version, old or new, learns why.
+            reject(
+              `Protocol version mismatch (editor ${PROTOCOL_VERSION}, relay ${value.protocolVersion}). The extension was updated: reload the VS Code window and restart the agent.`,
+            )
+          } else if (!isHandshakeNonce(value.nonce)) {
+            reject("Invalid pairing message.")
+          } else {
+            challenge = { relay: value.nonce, editor: handshakeNonce() }
+            const proof = handshakeProof(this.token, "editor", challenge.relay, challenge.editor)
+            send({ type: "challenge", nonce: challenge.editor, proof })
+          }
+        } else if (!object(value) || value.type !== "auth") {
           reject("Invalid pairing message.")
-        } else if (!this.tokenMatches(value.token)) {
+        } else if (!proofMatches(handshakeProof(this.token, "relay", challenge.relay, challenge.editor), value.proof)) {
           reject("Authentication failed.")
-        } else if (value.protocolVersion !== PROTOCOL_VERSION) {
-          reject(
-            `Protocol version mismatch (editor ${PROTOCOL_VERSION}, relay ${value.protocolVersion}). The extension was updated: reload the VS Code window and restart the agent.`,
-          )
         } else {
           authenticated = true
+          this.unauthenticated--
           clearTimeout(helloTimer)
           send({ type: "welcome" })
         }
@@ -149,7 +250,7 @@ export class Bridge {
       if (m.type === "cancel") {
         calls.get(m.id)?.abort()
       } else if (m.type === "return") {
-        if (this.owner === ws) this.controller.restore(m.report)
+        if (this.owns(ws)) this.controller.restore(m.report)
       } else if (m.type === "call") {
         if (calls.has(m.id)) {
           reject("A call with this ID is already pending.")
@@ -174,25 +275,43 @@ export class Bridge {
 
     ws.on("close", () => {
       clearTimeout(helloTimer)
+      if (!authenticated) this.unauthenticated--
       for (const abort of calls.values()) abort.abort()
-      if (this.owner === ws) {
+      if (this.owner?.ws === ws) {
+        const owned = this.owns(ws)
         this.owner = null
-        this.controller.disconnect()
+        if (owned) this.controller.disconnect()
       }
     })
+  }
+
+  /** Whether `ws` started the current session, or the last one if it has ended. */
+  private owns(ws: WebSocket): boolean {
+    return this.owner?.ws === ws && this.owner.session === this.controller.sessionId
+  }
+
+  /**
+   * The relay's working directory, if it's inside a workspace folder. The session reports edits
+   * under it, so one outside, like the home folder, would report the programmer's private files.
+   * The relay matches folders by their real paths, so these are compared that way too.
+   */
+  private workingDirectory(cwd: unknown): string | undefined {
+    if (typeof cwd !== "string") return undefined
+    const real = realpath(cwd)
+    return this.options.workspaceFolders().some((f) => withinFolder(realpath(f), real) !== undefined) ? cwd : undefined
   }
 
   private async dispatch(ws: WebSocket, tool: ToolName, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     const c = this.controller
     if (tool === "start") {
-      if (c.isActive && this.owner !== ws) {
+      if (c.isActive && !this.owns(ws)) {
         throw new ToolError("session_active", "Another agent is already pairing in this editor window.")
       }
-      const report = await c.start(optionalString(args.task), optionalString(args.cwd))
-      this.owner = ws
+      const report = await c.start(optionalString(args.task), this.workingDirectory(args.cwd))
+      this.owner = { ws, session: c.sessionId }
       return report
     }
-    if (this.owner !== ws) {
+    if (!this.owns(ws)) {
       throw new ToolError("no_session", "No pairing session is active. Call `start` to begin one.")
     }
     switch (tool) {
@@ -210,17 +329,18 @@ export class Bridge {
         throw new ToolError("invalid_arguments", `Unknown tool: ${String(tool)}`)
     }
   }
-
-  private tokenMatches(token: unknown): boolean {
-    if (typeof token !== "string") return false
-    const a = Buffer.from(token)
-    const b = Buffer.from(this.token)
-    return a.length === b.length && timingSafeEqual(a, b)
-  }
 }
 
-function hello(value: unknown): value is Extract<RelayMessage, { type: "hello" }> {
-  return object(value) && value.type === "hello" && typeof value.token === "string" && typeof value.protocolVersion === "number"
+function size(data: WebSocket.RawData): number {
+  return Array.isArray(data) ? data.reduce((n, b) => n + b.length, 0) : data.byteLength
+}
+
+function realpath(p: string): string {
+  try {
+    return fs.realpathSync(p)
+  } catch {
+    return p
+  }
 }
 
 function object(value: unknown): value is Record<string, unknown> {

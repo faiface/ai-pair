@@ -116,6 +116,14 @@ export class Controller {
   private pauseReasons = new Set<string>()
   private speed = 1
   private lastPosted = ""
+  private sessions = 0
+  /** Called as each session starts, before anything is played. */
+  onSessionStart?: () => void
+
+  /** Identifies the current session, ended or not: changes with each `start`; 0 before the first. */
+  get sessionId(): number {
+    return this.sessions
+  }
 
   constructor(
     private readonly editor: EditorPort,

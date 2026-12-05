@@ -16,6 +16,8 @@ type Owned = { terminal: vscode.Terminal; cwd: string; busy: boolean }
 
 export class PairTerminals implements vscode.Disposable {
   private readonly owned: Owned[] = []
+  /** What runs in each terminal, as shell integration reports it: ours, or the programmer's, typed by hand. */
+  private readonly running = new Map<vscode.Terminal, Set<vscode.TerminalShellExecution>>()
   private readonly disposables: vscode.Disposable[]
 
   constructor() {
@@ -23,6 +25,17 @@ export class PairTerminals implements vscode.Disposable {
       vscode.window.onDidCloseTerminal((t) => {
         const i = this.owned.findIndex((o) => o.terminal === t)
         if (i !== -1) this.owned.splice(i, 1)
+        this.running.delete(t)
+      }),
+      vscode.window.onDidStartTerminalShellExecution((e) => {
+        const executions = this.running.get(e.terminal) ?? new Set()
+        executions.add(e.execution)
+        this.running.set(e.terminal, executions)
+      }),
+      vscode.window.onDidEndTerminalShellExecution((e) => {
+        const executions = this.running.get(e.terminal)
+        executions?.delete(e.execution)
+        if (executions?.size === 0) this.running.delete(e.terminal)
       }),
     ]
   }
@@ -86,10 +99,16 @@ export class PairTerminals implements vscode.Disposable {
     return outcome
   }
 
+  /** An idle terminal of ours in `cwd`, or a new one. Not one the programmer has started something in. */
   private acquire(cwd: string): Owned {
     const idle = this.owned.find((o) => {
       const at = o.terminal.shellIntegration?.cwd?.fsPath ?? o.cwd
-      return !o.busy && o.terminal.exitStatus === undefined && samePath(path.resolve(at), path.resolve(cwd))
+      return (
+        !o.busy &&
+        !this.running.has(o.terminal) &&
+        o.terminal.exitStatus === undefined &&
+        samePath(path.resolve(at), path.resolve(cwd))
+      )
     })
     if (idle) return idle
     const terminal = vscode.window.createTerminal({ name: "AI Pair", cwd, iconPath: new vscode.ThemeIcon("comment-discussion") })

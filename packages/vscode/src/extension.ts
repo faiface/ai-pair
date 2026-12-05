@@ -27,6 +27,8 @@ export function activate(context: vscode.ExtensionContext): Api {
   })
   const controller = new Controller(editor, panel)
   editor.controller = controller
+  // However the session starts: by an agent, or the demo.
+  controller.onSessionStart = () => editor.snapshot()
   editor.onSelection = (ref) => panel.showSelection(ref)
   panel.controller = controller
   controller.setSpeed(speed.get())
