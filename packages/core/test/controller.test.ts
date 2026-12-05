@@ -243,6 +243,17 @@ describe("editing", () => {
     expect(editor.text("a.ts")).toBe("{\r\n  y\r\n}")
   })
 
+  it("types text with CRLF line endings as the editor's, whatever they are", async () => {
+    const { editor, controller } = setup({ "a.ts": "", "b.ts": "" })
+    editor.crlf.add(editor.resolvePath("a.ts"))
+    await controller.start()
+    await controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "{\r\n▌\r\n}" }, { type: "  y▌" }])
+    await until(controller.step([{ move: { file: "b.ts", line: 1, to: "line_end" } }, { type: "a\r\nb▌" }]))
+    await until(controller.step([]))
+    expect(editor.text("a.ts")).toBe("{\r\n  y\r\n}")
+    expect(editor.text("b.ts")).toBe("a\nb")
+  })
+
   it("moves to the spot between two texts", async () => {
     const { editor, controller } = setup({ "a.ts": 'import { type Context } from "./x"\nimport { a } from "./a"\n' })
     await controller.start()

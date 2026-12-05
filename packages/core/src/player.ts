@@ -353,7 +353,8 @@ export class Player {
       const text: unknown = fast ? action.type_fast : action.type
       const problem = typeProblem(text)
       if (problem) return fail("invalid_action", problem)
-      const [before, after] = (text as string).split(CURSOR_MARKER) as [string, string]
+      // Line breaks are the editor's: typed as its line ending, whatever the text has.
+      const [before, after] = (text as string).replaceAll("\r\n", "\n").split(CURSOR_MARKER) as [string, string]
       return this.type(before, after, fast, playing)
     }
 
