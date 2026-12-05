@@ -547,9 +547,9 @@ export class Controller {
   }
 
   private ready(call: Call, s: Session): boolean {
-    if (s.ended) return true
-    // An interrupted batch finishes promptly; wait for it, so the report says what was typed.
+    // An interrupted batch finishes promptly; wait for it, so the report says what was typed, even the final one.
     if (s.queue[0]?.state === "playing" && s.timeline.isInterrupted) return false
+    if (s.ended) return true
     switch (call.kind) {
       case "step":
         if (!call.batch) return s.queue.length === 0

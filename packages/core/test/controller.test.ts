@@ -1452,6 +1452,25 @@ describe("ending", () => {
   })
 })
 
+describe("ending by the programmer", () => {
+  it("reports the batch they cut off in the final report", async () => {
+    const { editor, controller } = setup({ "a.ts": "" })
+    await controller.start()
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "abcdefghij▌" }]))
+    const listened = track(controller.listen())
+    await advance(400)
+    controller.endSession()
+    await advance(100)
+    expect(listened.done).toBe(true)
+    expect(listened.value!.events).toEqual([{ kind: "end" }])
+    expect(listened.value!.batches).toMatchObject([{ id: 1, status: "interrupted" }])
+    const typed = editor.text("a.ts")
+    expect(typed.length).toBeGreaterThan(0)
+    expect(listened.value!.batches[0]!.unplayed).toEqual([{ type: "abcdefghij".slice(typed.length) + "▌" }])
+    expect(controller.isActive).toBe(false)
+  })
+})
+
 describe("session identity", () => {
   it("changes with each start, before anything happens in the session, and stays after it ends", async () => {
     const { controller } = setup()
