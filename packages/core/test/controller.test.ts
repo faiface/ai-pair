@@ -937,6 +937,42 @@ describe("interruptions", () => {
   })
 })
 
+describe("navigating", () => {
+  it("waits for a pause after the programmer's next edit, not one after edits already reported", async () => {
+    const { editor, controller } = setup({ "a.ts": "hello\n" })
+    await controller.start()
+    controller.takeTurn()
+    await until(controller.listen())
+    editor.userEdit("a.ts", 0, 0, "x")
+    await advance(200)
+    controller.userMessage("hi")
+    await until(controller.listen())
+    await advance(1500)
+    const listened = track(controller.listen())
+    await advance(10)
+    editor.userEdit("a.ts", 0, 0, "y")
+    await advance(500)
+    expect(listened.done).toBe(false)
+    await advance(600)
+    expect(listened.done).toBe(true)
+  })
+
+  it("waits for a pause after the programmer's last edit, when they went on after one", async () => {
+    const { editor, controller } = setup({ "a.ts": "hello\n" })
+    await controller.start()
+    controller.takeTurn()
+    await until(controller.listen())
+    editor.userEdit("a.ts", 0, 0, "x")
+    await advance(1500)
+    editor.userEdit("a.ts", 0, 0, "y")
+    const listened = track(controller.listen())
+    await advance(500)
+    expect(listened.done).toBe(false)
+    await advance(600)
+    expect(listened.done).toBe(true)
+  })
+})
+
 describe("turns", () => {
   it("lets the agent only comment during the programmer's turn", async () => {
     const { editor, controller } = setup({ "a.ts": "for (i <= n)\n" })

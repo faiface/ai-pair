@@ -287,6 +287,8 @@ export class Controller {
     if (s.scene.turn === "agent") {
       this.interrupt(s)
     } else {
+      // Ready again only once they pause again.
+      s.navigatorReady = false
       clearTimeout(s.navigatorTimer)
       s.navigatorTimer = setTimeout(() => {
         s.navigatorReady = true
@@ -671,6 +673,8 @@ export class Controller {
     s.latest = new Map()
     s.stale = false
     s.navigatorReady = false
+    // A pause in edits already reported doesn't make the next ones ready.
+    clearTimeout(s.navigatorTimer)
 
     const report: Report = { batches, events, turn: s.scene.turn }
     const b = submitted
