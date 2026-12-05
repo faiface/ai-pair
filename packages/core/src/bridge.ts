@@ -369,6 +369,8 @@ function relayMessage(value: unknown): value is RelayMessage {
 /** Returned reports are inserted into controller state, so validate their consumed fields too. */
 function returnedReport(value: unknown): boolean {
   if (!object(value) || (value.turn !== "agent" && value.turn !== "user")) return false
+  if (value.cursor !== undefined && !code(value.cursor)) return false
+  if (value.rejected !== undefined && !rejection(value.rejected)) return false
   return Array.isArray(value.batches) && value.batches.every((batch: unknown) => {
     if (!object(batch) || !callId(batch.id) || !(BATCH_STATUSES as readonly unknown[]).includes(batch.status)) return false
     if (batch.code !== undefined && !code(batch.code)) return false
@@ -384,6 +386,12 @@ function returnedReport(value: unknown): boolean {
       default: return false
     }
   })
+}
+
+function rejection(value: unknown): boolean {
+  return object(value) && callId(value.index) && object(value.action) &&
+    object(value.error) && typeof value.error.kind === "string" && typeof value.error.message === "string" &&
+    (value.code === undefined || code(value.code))
 }
 
 function code(value: unknown): boolean {

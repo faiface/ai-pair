@@ -274,6 +274,23 @@ it("takes back a report from its session's relay, even after it ended, but not i
   expect(restore).toHaveBeenCalledTimes(1)
 })
 
+it("takes back a report's rejection and cursor only when they're well formed", async () => {
+  const restore = vi.spyOn(controller, "restore").mockImplementation(() => {})
+  const ws = await connect()
+  await authenticate(ws)
+  await call(ws, 1, "start")
+  const code = { file: "a.ts", lines: [{ number: 1, text: "x" }] }
+  const rejected = { index: 1, action: { say: "hi" }, error: { kind: "no_line", message: "No line" } }
+  for (const report of [
+    { turn: "agent", batches: [], events: [], rejected: { index: 1 } },
+    { turn: "agent", batches: [], events: [], cursor: { file: "a.ts" } },
+    { turn: "agent", batches: [], events: [], rejected, cursor: code },
+  ]) ws.send(JSON.stringify({ type: "return", report }))
+  await call(ws, 2, "rewind")
+  expect(restore).toHaveBeenCalledTimes(1)
+  expect(restore.mock.calls[0]![0]).toMatchObject({ rejected, cursor: code })
+})
+
 it("ignores a working directory outside the workspace", async () => {
   const ws = await connect()
   await authenticate(ws)
