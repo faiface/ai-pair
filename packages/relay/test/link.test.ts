@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { afterEach, beforeEach, expect, it } from "vitest"
 import { WebSocketServer, type WebSocket } from "ws"
 import { PROTOCOL_VERSION } from "@ai-pair/protocol"
-import { EditorLink } from "../src/link"
+import { EditorLink, findWindows } from "../src/link"
 
 let dir: string
 const servers: WebSocketServer[] = []
@@ -19,8 +19,8 @@ afterEach(async () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-async function window(name: string, focused: number, connected: (ws: WebSocket) => void): Promise<WebSocketServer> {
-  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+async function window(name: string, focused: number, connected: (ws: WebSocket) => void, maxPayload?: number): Promise<WebSocketServer> {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0, maxPayload })
   servers.push(server)
   server.on("connection", connected)
   await new Promise<void>((resolve) => server.once("listening", resolve))
@@ -154,4 +154,36 @@ it("tells pending calls why the editor rejected the connection after welcoming i
     code: "no_editor",
     message: "The editor ended the connection: A call with this ID is already pending.",
   })
+})
+
+it("names the setting when the editor refuses a message as too large", async () => {
+  await window("editor", 1, (ws) => {
+    ws.on("message", (data) => {
+      const message = JSON.parse(String(data))
+      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+    })
+    ws.on("error", () => {})
+  }, 1024)
+  await expect(link().call("step", { actions: [{ type: "x".repeat(4096) }] })).rejects.toMatchObject({
+    code: "no_editor",
+    message: expect.stringContaining("aiPair.maxMessageMB"),
+  })
+})
+
+it("skips discovery files that aren't a window's", async () => {
+  const garbage = (name: string, value: unknown) => fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(value))
+  garbage("empty", {})
+  garbage("folders", { pid: process.pid, port: 1, token: "x", protocolVersion: PROTOCOL_VERSION, lastFocused: 9 })
+  garbage("folder", { pid: process.pid, workspaceFolders: "/project", port: 1, token: "x", protocolVersion: PROTOCOL_VERSION, lastFocused: 9 })
+  garbage("pid", { pid: "1", workspaceFolders: ["/project"], port: 1, token: "x", protocolVersion: PROTOCOL_VERSION, lastFocused: 9 })
+  garbage("null", null)
+  await window("editor", 1, (ws) => {
+    ws.on("message", (data) => {
+      const message = JSON.parse(String(data))
+      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+      if (message.type === "call") ws.send(JSON.stringify({ type: "result", id: message.id, result: "found" }))
+    })
+  })
+  expect(findWindows(["/project"], dir).windows.map((w) => w.token)).toEqual(["test"])
+  await expect(link().call("start", {})).resolves.toBe("found")
 })

@@ -12,10 +12,13 @@ let dir: string
 let bridge: Bridge
 let port: number
 let token: string
+let controller: Controller
+let panel: FakePanel
 const sockets: WebSocket[] = []
 beforeEach(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-pair-bridge-"))
-  const controller = new Controller(new FakeEditor(), new FakePanel(), testConfig)
+  panel = new FakePanel()
+  controller = new Controller(new FakeEditor(), panel, testConfig)
   bridge = new Bridge(controller, { dir, workspaceFolders: () => ["/project"] })
   await bridge.start()
   ;({ port, token } = JSON.parse(fs.readFileSync(bridge.file, "utf8")))
@@ -125,4 +128,122 @@ it("applies a changed size limit to new connections", async () => {
   const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)))
   ws.send(JSON.stringify({ type: "hello", token: "x".repeat(2048), protocolVersion: PROTOCOL_VERSION }))
   await expect(closed).resolves.toBe(1009)
+})
+
+function call(ws: WebSocket, id: number, tool: string, args: Record<string, unknown> = {}): Promise<any> {
+  const reply = new Promise((resolve) => {
+    const on = (data: WebSocket.RawData) => {
+      const m = JSON.parse(String(data))
+      if (m.id !== id) return
+      ws.off("message", on)
+      resolve(m)
+    }
+    ws.on("message", on)
+  })
+  ws.send(JSON.stringify({ type: "call", id, tool, args }))
+  return reply
+}
+const tick = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms))
+
+it("ignores whatever a rejected relay sends after its rejection", async () => {
+  const ws = await connect()
+  const replies: unknown[] = []
+  ws.on("message", (data) => replies.push(JSON.parse(String(data))))
+  // Sent together, so they arrive before the editor's close frame reaches the relay.
+  ws.send("{")
+  ws.send(JSON.stringify({ type: "hello", token, protocolVersion: PROTOCOL_VERSION }))
+  ws.send(JSON.stringify({ type: "call", id: 1, tool: "start", args: {} }))
+  await new Promise((resolve) => ws.once("close", resolve))
+  expect(replies).toEqual([{ type: "rejected", reason: "Invalid pairing message." }])
+  expect(controller.sessionId).toBe(0)
+  expect(panel.events.filter((e) => e.type === "session")).toEqual([])
+})
+
+it("ignores calls after rejecting a duplicate call ID", async () => {
+  const ws = await connect()
+  await authenticate(ws)
+  // Sent together, so the first call is still pending when its ID comes again.
+  ws.send(JSON.stringify({ type: "call", id: 1, tool: "listen", args: {} }))
+  ws.send(JSON.stringify({ type: "call", id: 1, tool: "listen", args: {} }))
+  ws.send(JSON.stringify({ type: "call", id: 2, tool: "start", args: {} }))
+  await new Promise((resolve) => ws.once("close", resolve))
+  await tick()
+  expect(controller.sessionId).toBe(0)
+})
+
+it("terminates a connection that sends a large frame before authenticating, without answering it", async () => {
+  const ws = await connect()
+  const replies: unknown[] = []
+  ws.on("message", (data) => replies.push(String(data)))
+  const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)))
+  ws.send(JSON.stringify({ type: "hello", token: "x".repeat(8000), protocolVersion: PROTOCOL_VERSION }))
+  expect(await closed).toBe(1006)
+  expect(replies).toEqual([])
+})
+
+it("refuses connections from web pages", async () => {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`, { origin: "https://example.com" })
+  sockets.push(ws)
+  ws.on("error", () => {})
+  const outcome = await new Promise((resolve) => {
+    ws.once("open", () => resolve("open"))
+    ws.once("unexpected-response", (_req, res) => resolve(res.statusCode))
+  })
+  expect(outcome).toBe(403)
+})
+
+it("limits how many relays may be connected without authenticating", async () => {
+  const waiting = await Promise.all(Array.from({ length: 8 }, connect))
+  const extra = new WebSocket(`ws://127.0.0.1:${port}`)
+  sockets.push(extra)
+  extra.on("error", () => {})
+  const outcome = await new Promise((resolve) => {
+    extra.once("open", () => resolve("open"))
+    extra.once("unexpected-response", (_req, res) => resolve(res.statusCode))
+  })
+  expect(outcome).toBe(503)
+  // An authenticated relay frees its place.
+  await authenticate(waiting[0]!)
+  await authenticate(await connect())
+})
+
+it("gives a relay no say in a session it didn't start", async () => {
+  const ws = await connect()
+  await authenticate(ws)
+  await call(ws, 1, "start")
+  await call(ws, 2, "end")
+  // A session started some other way, like the demo, isn't the relay's.
+  await controller.start("demo")
+  expect(await call(ws, 4, "listen")).toMatchObject({ type: "error", code: "no_session" })
+  expect(await call(ws, 5, "start")).toMatchObject({ type: "error", code: "session_active" })
+  ws.close()
+  await tick()
+  expect(controller.isActive).toBe(true)
+})
+
+it("ignores a working directory outside the workspace", async () => {
+  const ws = await connect()
+  await authenticate(ws)
+  await call(ws, 1, "start", { cwd: "/" })
+  expect(controller.involves("/home/me/.env")).toBe(false)
+  await call(ws, 2, "end")
+  await call(ws, 3, "start", { cwd: "/project/src" })
+  expect(controller.involves("/project/src/a.ts")).toBe(true)
+})
+
+it("writes its discovery file privately, and prunes those of windows that are gone", async () => {
+  bridge.dispose()
+  fs.chmodSync(dir, 0o755)
+  fs.writeFileSync(path.join(dir, "999999999.json"), JSON.stringify({ pid: 999_999_999 }))
+  // Alive, or at least not provably gone: pid 1 can't be signalled by us, which counts as alive.
+  fs.writeFileSync(path.join(dir, "1.json"), JSON.stringify({ pid: 1 }))
+  bridge = new Bridge(controller, { dir, workspaceFolders: () => ["/project"] })
+  await bridge.start()
+  expect(fs.readdirSync(dir).sort()).toEqual(["1.json", `${process.pid}.json`].sort())
+  if (process.platform !== "win32") {
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700)
+    expect(fs.statSync(bridge.file).mode & 0o777).toBe(0o600)
+  }
+  bridge.focused()
+  expect(fs.readdirSync(dir).filter((f) => !f.endsWith(".json"))).toEqual([])
 })

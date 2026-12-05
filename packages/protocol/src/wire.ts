@@ -26,6 +26,16 @@ export function discoveryDir(): string {
   return path.join(aiPairHome(), "windows")
 }
 
+/** Whether a process is running. One we may not signal (EPERM) is someone else's, and running. */
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
 export type ToolName = "start" | "step" | "listen" | "end" | "read"
 
 export type RelayMessage =
