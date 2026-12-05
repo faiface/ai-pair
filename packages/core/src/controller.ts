@@ -102,6 +102,7 @@ export class Controller {
   private call: Call | null = null
   private chain: Promise<unknown> = Promise.resolve()
   private nextBatchId = 1
+  private sessions = 0
   private pauseReasons = new Set<string>()
   private speed = 1
   private lastPosted = ""
@@ -111,6 +112,9 @@ export class Controller {
     private readonly panel: PanelPort,
     private config: Config = defaultConfig,
   ) {}
+
+  /** Called as each session starts, before anything else can happen in it. */
+  onSessionStart?: () => void
 
   // ---- Tools -------------------------------------------------------------
 
@@ -159,6 +163,8 @@ export class Controller {
         seen: new Map(),
       }
       this.session = s
+      this.sessions++
+      this.onSessionStart?.()
       this.lastPosted = ""
       this.panel.post({ type: "session", active: true, task })
       this.render()
@@ -452,8 +458,18 @@ export class Controller {
       s.baselines.has(file) ||
       cursor?.file === file ||
       point?.file === file ||
-      s.queue.some((b) => b.after?.edits.has(file))
+      s.queue.some((b) => {
+        const after = b.after
+        if (!after) return false
+        const { cursor, point } = after.scene
+        return after.edits.has(file) || after.lines.has(file) || cursor?.file === file || point?.file === file
+      })
     )
+  }
+
+  /** Identifies the current session, ended or not: changes with each `start`; 0 before the first. */
+  get sessionId(): number {
+    return this.sessions
   }
 
   get isPaused(): boolean {

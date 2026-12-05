@@ -1398,4 +1398,31 @@ describe("involves", () => {
     await controller.read(abs("/other/read.ts"))
     expect(controller.involves(abs("/other/read.ts"))).toBe(true)
   })
+
+  it("covers a file a queued batch goes to without editing it", async () => {
+    const { controller } = setup({ "/other/empty.ts": "" })
+    const abs = (p: string) => nodePath.resolve(p)
+    await controller.start(undefined, abs("/work"))
+    controller.pause()
+    await controller.step([{ move: { file: abs("/other/empty.ts"), line: 1, to: "line_end" } }])
+    expect(controller.involves(abs("/other/empty.ts"))).toBe(true)
+  })
+})
+
+describe("session identity", () => {
+  it("changes with each start, before anything happens in the session, and stays after it ends", async () => {
+    const { controller } = setup()
+    expect(controller.sessionId).toBe(0)
+    const started: number[] = []
+    controller.onSessionStart = () => started.push(controller.sessionId)
+    await controller.start()
+    expect(started).toEqual([1])
+    await expect(controller.start()).rejects.toMatchObject({ code: "session_active" })
+    expect(controller.sessionId).toBe(1)
+    await until(controller.end())
+    expect(controller.isActive).toBe(false)
+    expect(controller.sessionId).toBe(1)
+    await controller.start()
+    expect(started).toEqual([1, 2])
+  })
 })
