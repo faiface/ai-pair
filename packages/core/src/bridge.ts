@@ -212,11 +212,6 @@ export class Bridge {
 
     ws.on("message", (data) => {
       if (closing) return
-      if (!authenticated && size(data) > MAX_HANDSHAKE_BYTES) {
-        closing = true
-        ws.terminate()
-        return
-      }
       let value: unknown
       try {
         value = JSON.parse(String(data))
@@ -383,10 +378,6 @@ function listening(port: number | undefined): Promise<boolean> {
 function raiseMaxPayload(ws: WebSocket, bytes: number): void {
   const receiver = (ws as unknown as { _receiver?: { _maxPayload?: number } })._receiver
   if (receiver && typeof receiver._maxPayload === "number") receiver._maxPayload = bytes
-}
-
-function size(data: WebSocket.RawData): number {
-  return Array.isArray(data) ? data.reduce((n, b) => n + b.length, 0) : data.byteLength
 }
 
 function realpath(p: string): string {

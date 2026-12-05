@@ -404,7 +404,8 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
     if (editor?.document.uri.scheme === "file") this.onSelectionChange(editor)
     const target = this.target()
     if (!editor || Date.now() < this.selfNavUntil || !target || !FOLLOWING.has(this.state)) return
-    if (editor.document.uri.fsPath !== target.file) this.controller?.pause("away")
+    // A diff's git side shares the file's path, but isn't the file the view follows.
+    if (editor.document.uri.scheme !== "file" || editor.document.uri.fsPath !== target.file) this.controller?.pause("away")
   }
 
   private onScroll(e: vscode.TextEditorVisibleRangesChangeEvent): void {
