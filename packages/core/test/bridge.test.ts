@@ -1,7 +1,7 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { afterEach, beforeEach, expect, it } from "vitest"
+import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import WebSocket from "ws"
 import { PROTOCOL_VERSION, handshakeNonce, handshakeProof } from "@ai-pair/protocol"
 import { Bridge } from "../src/bridge"
@@ -255,6 +255,23 @@ it("gives a relay no say in a session it didn't start", async () => {
   ws.close()
   await tick()
   expect(controller.isActive).toBe(true)
+})
+
+it("takes back a report from its session's relay, even after it ended, but not into a later session", async () => {
+  const restore = vi.spyOn(controller, "restore").mockImplementation(() => {})
+  const report = { turn: "agent", batches: [], events: [] }
+  const ws = await connect()
+  await authenticate(ws)
+  await call(ws, 1, "start")
+  await call(ws, 2, "end")
+  ws.send(JSON.stringify({ type: "return", report }))
+  // Messages are handled in order: once this is answered, the return has been.
+  await call(ws, 3, "rewind")
+  expect(restore).toHaveBeenCalledTimes(1)
+  await controller.start("demo")
+  ws.send(JSON.stringify({ type: "return", report }))
+  await call(ws, 4, "rewind")
+  expect(restore).toHaveBeenCalledTimes(1)
 })
 
 it("ignores a working directory outside the workspace", async () => {

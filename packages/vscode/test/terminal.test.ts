@@ -27,11 +27,11 @@ it("doesn't reuse a terminal in which the programmer started something", () => {
 
   // The programmer runs a dev server in the agent's idle terminal, by hand.
   const execution = {}
-  mock.started!({ terminal: first, execution })
+  mock.started?.({ terminal: first, execution })
   const second = acquire("/work")
   expect(second).not.toBe(first)
 
-  mock.ended!({ terminal: first, execution, exitCode: 0 })
+  mock.ended?.({ terminal: first, execution, exitCode: 0 })
   expect(acquire("/work")).toBe(first)
   terminals.dispose()
 })
