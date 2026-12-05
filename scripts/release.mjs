@@ -117,7 +117,9 @@ try {
   } catch {
     // Can't tell.
   }
-  const undo = `git tag -d ${tag}${committed ? " && git reset --soft HEAD~1" : ""}`
+  // Back to before the release, with the changelog's edits kept: the bump goes, or the checks above
+  // would refuse to start again.
+  const undo = `git tag -d ${tag}${committed ? ` && git reset --soft HEAD~1 && git checkout HEAD -- ${MANIFEST} package-lock.json` : ""}`
   fail(
     listed
       ? `vsce reported a failure, but ${version} is on the Marketplace. The commit and tag are kept. Finish with:\n  git push origin main ${tag}\n  gh release create ${tag} ${vsix} --title ${version} --notes-file <its changelog section>`
