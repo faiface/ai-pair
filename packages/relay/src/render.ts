@@ -13,11 +13,17 @@ export function renderReport(report: Report, tool: ReportingTool): string {
   if (report.submitted) sections.push(`Batch ${report.submitted.id} is ${report.submitted.status}.`)
   if (report.rejected) sections.push(renderRejected(report.rejected))
   if (report.cursor) sections.push(`Your cursor, in ${report.cursor.file}:\n${renderCode(report.cursor)}`)
-  if (report.waiting) {
-    sections.push(tool === "listen" ? "Nothing has happened yet. Call `listen` again." : "Nothing has finished yet. Carry on as usual.")
-  }
   const ended = report.events.some((e) => e.kind === "end")
-  if (tool === "end" && !ended) sections.push("The session has ended.")
+  if (report.waiting && !ended) {
+    sections.push(
+      tool === "listen"
+        ? "Nothing has happened yet. Call `listen` again."
+        : tool === "end"
+          ? "Your batches are still playing, so the session hasn't ended yet. Call `end` again, with your summary."
+          : "Nothing has finished yet. Carry on as usual.",
+    )
+  }
+  if (tool === "end" && !ended && !report.waiting) sections.push("The session has ended.")
   else if (report.turn === "user" && !ended) {
     sections.push("It's the programmer's turn: you're the navigator. Only `say` and `point` work, and `listen` follows along.")
   }
@@ -27,7 +33,8 @@ export function renderReport(report: Report, tool: ReportingTool): string {
 export function renderFile(content: FileContent): string {
   const header = content.dirty ? `${content.file} (with unsaved changes in the editor):` : `${content.file}:`
   if (content.lines.length === 0 && !content.end) return `${header} no lines in this range.`
-  return `${header}\n${renderLines(content.lines, endNote(content.end))}`
+  const cut = content.next_line !== undefined ? `(cut off here; \`read\` from line ${content.next_line} for more)` : undefined
+  return `${header}\n${renderLines(content.lines, endNote(content.end) ?? cut)}`
 }
 
 function renderEvent(e: Event): string {

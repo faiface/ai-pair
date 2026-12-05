@@ -80,6 +80,11 @@ function row(ranges: readonly vscode.Range[], line: number): number {
   return above + line - ranges.at(-1)!.end.line - 1
 }
 
+/** Whether `doc` is the file `file` itself, not another document with its path. */
+function isFile(doc: vscode.TextDocument, file: string): boolean {
+  return doc.uri.scheme === "file" && doc.uri.fsPath === file
+}
+
 const CURSOR = "var(--vscode-aiPair-cursor)"
 const READ = "var(--vscode-aiPair-cursorRead)"
 const CURSOR_TEXT = "var(--vscode-aiPair-cursorForeground)"
@@ -138,7 +143,6 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
       navigator: cursorDecoration(CURSOR, "dotted", 0.8),
     }
     this.setAgentName(agentName)
-    for (const doc of vscode.workspace.textDocuments) this.track(doc)
     this.disposables.push(
       vscode.workspace.onDidOpenTextDocument((doc) => this.track(doc)),
       vscode.workspace.onDidCloseTextDocument((doc) => this.mirror.delete(doc.uri.fsPath)),
@@ -185,7 +189,8 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
   }
 
   displayPath(file: string): string {
-    return this.inWorkspace(file) ? path.relative(this.root, file) : file
+    // Relative paths resolve against the first folder, so only its files can be named relative to it.
+    return withinFolder(this.root, file) !== undefined ? path.relative(this.root, file) : file
   }
 
   async getText(file: string): Promise<string> {
@@ -322,11 +327,25 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
 
   // ---- Programmer activity -------------------------------------------------
 
+  /**
+   * Call as a session starts: copies the open documents, to tell what each change changed. Only
+   * during a session: outside one, nothing is reported, so keeping copies, and reading every
+   * document on every keystroke, would be wasted.
+   */
+  snapshot(): void {
+    this.mirror.clear()
+    for (const doc of vscode.workspace.textDocuments) this.track(doc)
+  }
+
   private track(doc: vscode.TextDocument): void {
-    if (doc.uri.scheme === "file") this.mirror.set(doc.uri.fsPath, doc.getText())
+    if (doc.uri.scheme === "file" && this.controller?.isActive) this.mirror.set(doc.uri.fsPath, doc.getText())
   }
 
   private onChange(e: vscode.TextDocumentChangeEvent): void {
+    if (!this.controller?.isActive) {
+      this.mirror.clear()
+      return
+    }
     const doc = e.document
     if (doc.uri.scheme !== "file" || e.contentChanges.length === 0) return
     const file = doc.uri.fsPath
@@ -353,7 +372,9 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
       return
     }
 
-    if (before === undefined || !this.inWorkspace(file)) return
+    // Sessions can work in any workspace folder, or in files outside them by absolute path. Those
+    // report changes so playback never uses stale offsets; other files outside stay private.
+    if (before === undefined || !(this.inWorkspace(file) || this.controller?.involves(file))) return
     if (this.byProgrammer(e, after)) this.controller?.userEdit(file, before, after, changes)
     else this.controller?.otherEdit(file, before, after, changes)
   }
@@ -383,14 +404,15 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
     if (editor?.document.uri.scheme === "file") this.onSelectionChange(editor)
     const target = this.target()
     if (!editor || Date.now() < this.selfNavUntil || !target || !FOLLOWING.has(this.state)) return
-    if (editor.document.uri.fsPath !== target.file) this.controller?.pause("away")
+    // A diff's git side shares the file's path, but isn't the file the view follows.
+    if (editor.document.uri.scheme !== "file" || editor.document.uri.fsPath !== target.file) this.controller?.pause("away")
   }
 
   private onScroll(e: vscode.TextEditorVisibleRangesChangeEvent): void {
     this.viewport(e.textEditor)
     const target = this.target()
     if (Date.now() < this.selfNavUntil || !target || !FOLLOWING.has(this.state)) return
-    if (e.textEditor.document.uri.fsPath !== target.file) return
+    if (!isFile(e.textEditor.document, target.file)) return
     const line = e.textEditor.document.positionAt(target.offset).line
     const visible = e.visibleRanges.some((r) => r.start.line <= line && line <= r.end.line)
     if (!visible) this.controller?.pause("away")
@@ -543,8 +565,9 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
   private redraw(): void {
     const cursorKey = this.state === "read" ? (this.pulseOn ? "read" : "readDim") : this.state
     for (const editor of vscode.window.visibleTextEditors) {
-      const file = editor.document.uri.fsPath
       const doc = editor.document
+      // Nothing is drawn in a diff's other side, or any document that isn't a file.
+      const file = doc.uri.scheme === "file" ? doc.uri.fsPath : undefined
       const here = this.cursor && this.cursor.file === file ? this.cursor : null
       const at = here ? [new vscode.Range(doc.positionAt(here.offset), doc.positionAt(here.offset))] : []
       for (const [key, type] of Object.entries(this.cursorTypes)) editor.setDecorations(type, key === cursorKey ? at : [])
@@ -580,11 +603,12 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
   }
 
   private inWorkspace(file: string): boolean {
-    return !path.relative(this.root, file).startsWith("..")
+    return (vscode.workspace.workspaceFolders ?? []).some((folder) => withinFolder(folder.uri.fsPath, file) !== undefined)
   }
 
+  /** The file's own document: a diff's other side, from git say, may have the same path. */
   private openDocument(file: string): vscode.TextDocument | undefined {
-    return vscode.workspace.textDocuments.find((d) => d.uri.fsPath === file)
+    return vscode.workspace.textDocuments.find((d) => isFile(d, file))
   }
 
   private async document(file: string): Promise<vscode.TextDocument> {
@@ -592,7 +616,7 @@ export class VsCodeEditor implements EditorPort, vscode.Disposable {
   }
 
   private visibleEditor(file: string): vscode.TextEditor | undefined {
-    return vscode.window.visibleTextEditors.find((e) => e.document.uri.fsPath === file)
+    return vscode.window.visibleTextEditors.find((e) => isFile(e.document, file))
   }
 
   dispose(): void {

@@ -243,6 +243,17 @@ describe("editing", () => {
     expect(editor.text("a.ts")).toBe("{\r\n  y\r\n}")
   })
 
+  it("types text with CRLF line endings as the editor's, whatever they are", async () => {
+    const { editor, controller } = setup({ "a.ts": "", "b.ts": "" })
+    editor.crlf.add(editor.resolvePath("a.ts"))
+    await controller.start()
+    await controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "{\r\n▌\r\n}" }, { type: "  y▌" }])
+    await until(controller.step([{ move: { file: "b.ts", line: 1, to: "line_end" } }, { type: "a\r\nb▌" }]))
+    await until(controller.step([]))
+    expect(editor.text("a.ts")).toBe("{\r\n  y\r\n}")
+    expect(editor.text("b.ts")).toBe("a\nb")
+  })
+
   it("moves to the spot between two texts", async () => {
     const { editor, controller } = setup({ "a.ts": 'import { type Context } from "./x"\nimport { a } from "./a"\n' })
     await controller.start()
@@ -937,6 +948,42 @@ describe("interruptions", () => {
   })
 })
 
+describe("navigating", () => {
+  it("waits for a pause after the programmer's next edit, not one after edits already reported", async () => {
+    const { editor, controller } = setup({ "a.ts": "hello\n" })
+    await controller.start()
+    controller.takeTurn()
+    await until(controller.listen())
+    editor.userEdit("a.ts", 0, 0, "x")
+    await advance(200)
+    controller.userMessage("hi")
+    await until(controller.listen())
+    await advance(1500)
+    const listened = track(controller.listen())
+    await advance(10)
+    editor.userEdit("a.ts", 0, 0, "y")
+    await advance(500)
+    expect(listened.done).toBe(false)
+    await advance(600)
+    expect(listened.done).toBe(true)
+  })
+
+  it("waits for a pause after the programmer's last edit, when they went on after one", async () => {
+    const { editor, controller } = setup({ "a.ts": "hello\n" })
+    await controller.start()
+    controller.takeTurn()
+    await until(controller.listen())
+    editor.userEdit("a.ts", 0, 0, "x")
+    await advance(1500)
+    editor.userEdit("a.ts", 0, 0, "y")
+    const listened = track(controller.listen())
+    await advance(500)
+    expect(listened.done).toBe(false)
+    await advance(600)
+    expect(listened.done).toBe(true)
+  })
+})
+
 describe("turns", () => {
   it("lets the agent only comment during the programmer's turn", async () => {
     const { editor, controller } = setup({ "a.ts": "for (i <= n)\n" })
@@ -1015,6 +1062,193 @@ describe("cancellation", () => {
       [1, "completed"],
       [2, "completed"],
     ])
+  })
+})
+
+describe("deleting", () => {
+  it("doesn't delete when an edit arrives while it brings up the file", async () => {
+    const { editor, controller } = setup({ "a.ts": "0123456789\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    await until(controller.step([{ select: { file: "a.ts", line: 1, text: "456" } }]))
+    await until(controller.step([]))
+    const show = editor.show.bind(editor)
+    editor.show = async (file: string) => {
+      await show(file)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      editor.userEdit("a.ts", 0, 0, "AB")
+    }
+    const step = await until(controller.step([{ delete: true }]))
+    expect(step.submitted).toEqual({ id: 2, status: "playing" })
+    const report = await until(controller.listen())
+    expect(report.batches).toMatchObject([{ id: 2, status: "discarded", unplayed: [{ delete: true }] }])
+    expect(editor.text("a.ts")).toBe("AB0123456789\n")
+  })
+})
+
+describe("long files and lines", () => {
+  const minified = "var a=1;".repeat(50_000) + "foo();"
+
+  it("quotes a long line around what's looked for, cut, in errors and candidates", async () => {
+    const { controller } = setup({ "m.js": minified + "\nbar();\n" })
+    await controller.start()
+    await controller.read("m.js")
+    const missing = await until(controller.step([{ move: { file: "m.js", line: 1, at: "zz▌z" } }]))
+    expect(JSON.stringify(missing).length).toBeLessThan(5000)
+    expect(missing.rejected?.error.message).toMatch(/line 1 reads "var a=1;.*\[…\d+ more characters\]"/)
+    const elsewhere = await until(controller.step([{ select: { file: "m.js", line: 2, text: "foo()" } }]))
+    expect(JSON.stringify(elsewhere).length).toBeLessThan(5000)
+    const [candidate] = elsewhere.rejected!.error.candidates!
+    expect(candidate!.line).toBe(1)
+    expect(candidate!.context).toMatch(/^\[\d+ more characters…\] .*foo\(\);$/)
+  })
+
+  it("cuts a long line of a report's code around the cursor", async () => {
+    const { controller } = setup({ "m.js": minified + "\n" })
+    await controller.start()
+    await controller.read("m.js")
+    await until(controller.step([{ move: { file: "m.js", line: 1, at: "foo(▌)" } }]))
+    const report = await until(controller.step([]))
+    const line = report.batches[0]!.code!.lines[0]!
+    expect(line.text.length).toBeLessThan(600)
+    expect(line.text).toMatch(/^\[\d+ more characters…\] .*a=1;foo\(▌\);$/)
+  })
+
+  it("reads at most so many lines, saying where to read on, and only those are seen", async () => {
+    const text = Array.from({ length: 3000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n"
+    const { controller } = setup({ "a.ts": text })
+    await controller.start()
+    const content = await controller.read("a.ts")
+    expect(content.lines).toHaveLength(2000)
+    expect(content.lines.at(-1)).toEqual({ number: 2000, text: "line 2000" })
+    expect(content.next_line).toBe(2001)
+    expect(content.end).toBeUndefined()
+    const unseen = await until(controller.step([{ move: { file: "a.ts", line: 2001, to: "line_end" } }]))
+    expect(unseen.rejected?.error.kind).toBe("line_not_seen")
+    const rest = await controller.read("a.ts", 2001)
+    expect(rest.lines).toHaveLength(1000)
+    expect(rest.next_line).toBeUndefined()
+    expect(rest.end).toEqual({ final_newline: true })
+    const limited = await controller.read("a.ts", 10, 20)
+    expect(limited.lines).toHaveLength(11)
+    expect(limited.next_line).toBeUndefined()
+  })
+
+  it("reads at most so many characters, and cuts a long line", async () => {
+    const { controller } = setup({ "a.ts": ("x".repeat(3000) + "\n").repeat(100), "m.js": minified + "\n" })
+    await controller.start()
+    const content = await controller.read("a.ts")
+    expect(content.lines).toHaveLength(33)
+    expect(content.next_line).toBe(34)
+    const long = await controller.read("m.js")
+    expect(long.lines).toHaveLength(1)
+    expect(long.lines[0]!.text).toMatch(/^var a=1;.* \[…\d+ more characters\]$/)
+    expect(long.lines[0]!.text.length).toBeLessThan(4100)
+    expect(long.end).toEqual({ final_newline: true })
+  })
+})
+
+describe("restoring a report", () => {
+  it("delivers a rejection again, at once, and discards the batch planned without it", async () => {
+    const { controller } = setup({ "a.ts": "abc\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    const lost = await until(controller.step([{ move: { file: "a.ts", line: 1, at: "zz▌z" } }]))
+    expect(lost.rejected?.error.kind).toBe("not_found")
+    controller.restore(lost)
+    const report = await until(controller.listen(), 100)
+    expect(report.waiting).toBeUndefined()
+    expect(report.rejected).toEqual(lost.rejected)
+  })
+
+  it("discards the next batch, planned without knowing of the rejection, and reports it once", async () => {
+    const { controller } = setup({ "a.ts": "abc\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    const lost = await until(controller.step([{ move: { file: "a.ts", line: 1, at: "zz▌z" } }]))
+    controller.restore(lost)
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }]))
+    expect(report.rejected).toEqual(lost.rejected)
+    expect(report.batches).toMatchObject([{ id: 1, status: "discarded" }])
+    const next = await until(controller.step([]))
+    expect(next.rejected).toBeUndefined()
+  })
+
+  it("shows the cursor again", async () => {
+    const { editor, controller } = setup({ "a.ts": "abc\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }]))
+    await until(controller.step([]))
+    editor.userEdit("a.ts", 0, 0, "x")
+    const lost = await until(controller.listen())
+    expect(lost.cursor?.lines).toEqual([{ number: 1, text: "xabc▌" }])
+    controller.restore(lost)
+    const report = await until(controller.listen())
+    expect(report.cursor).toEqual(lost.cursor)
+  })
+})
+
+describe("cancellation while rehearsing", () => {
+  /** Holds the next `getText` until released, so a call can be cancelled while its batch rehearses. */
+  function holdGetText(editor: ReturnType<typeof setup>["editor"]) {
+    const getText = editor.getText.bind(editor)
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let first = true
+    editor.getText = async (file: string) => {
+      if (first) {
+        first = false
+        await held
+      }
+      return getText(file)
+    }
+    return () => release()
+  }
+
+  it("returns a step cancelled while its batch rehearses at once, and keeps the batch", async () => {
+    const { editor, controller } = setup({ "a.ts": "" })
+    await controller.start()
+    const release = holdGetText(editor)
+    const abort = new AbortController()
+    const step = track(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "ab▌" }], abort.signal))
+    await advance(10)
+    abort.abort()
+    release()
+    await advance(10)
+    expect(step.error).toMatchObject({ code: "cancelled" })
+    const report = await until(controller.step([]))
+    expect(report.batches).toMatchObject([{ id: 1, status: "completed" }])
+    expect(editor.text("a.ts")).toBe("ab")
+  })
+
+  it("returns a step cancelled while its batch rehearses at once, also when it would be rejected, taking nothing", async () => {
+    const { editor, controller } = setup({ "a.ts": "abc\n", "b.ts": "" })
+    await controller.start()
+    await controller.read("a.ts")
+    editor.otherEdit("b.ts", 0, 0, "x")
+    const release = holdGetText(editor)
+    const abort = new AbortController()
+    const step = track(controller.step([{ move: { file: "a.ts", line: 1, at: "zz▌z" } }], abort.signal))
+    await advance(10)
+    abort.abort()
+    release()
+    await advance(10)
+    expect(step.error).toMatchObject({ code: "cancelled" })
+    const report = await until(controller.step([]))
+    expect(report.events).toMatchObject([{ kind: "edit", file: "b.ts", by: "other" }])
+  })
+
+  it("fails a step whose session went away while its batch rehearsed, at once", async () => {
+    const { editor, controller } = setup({ "a.ts": "" })
+    await controller.start()
+    const release = holdGetText(editor)
+    const step = track(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }]))
+    await advance(10)
+    controller.disconnect()
+    release()
+    await advance(10)
+    expect(step.error).toMatchObject({ code: "no_session" })
   })
 })
 
@@ -1139,6 +1373,32 @@ describe("shared selections", () => {
 })
 
 describe("run", () => {
+  /** Saving takes 500 ms, so an interruption can arrive during the save before a `run`. */
+  function slowSave(editor: ReturnType<typeof setup>["editor"]) {
+    const save = editor.save.bind(editor)
+    editor.save = async (file: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      return save(file)
+    }
+  }
+
+  for (const confirmCommands of [true, false]) {
+    it(`doesn't run a command when interrupted while saving before it${confirmCommands ? ", asking first" : ""}`, async () => {
+      const { editor, controller } = setup({ "a.ts": "" }, { confirmCommands, maxBlockMs: 5000 })
+      slowSave(editor)
+      await controller.start()
+      await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "x▌" }, { run: "npm test" }]))
+      await advance(300)
+      controller.userInterrupt()
+      const listened = track(controller.listen())
+      await advance(1000)
+      expect(listened.done).toBe(true)
+      expect(listened.value!.waiting).toBeUndefined()
+      expect(listened.value!.batches).toMatchObject([{ id: 1, status: "interrupted", unplayed: [{ run: "npm test" }] }])
+      expect(editor.commands).toEqual([])
+    })
+  }
+
   it("runs a command, reporting its output and exit code with the batch", async () => {
     const { editor, panel, controller } = setup({}, { confirmCommands: false })
     editor.commandScript["npm test"] = { ms: 3000, exitCode: 0, output: "4 passed" }
@@ -1340,7 +1600,87 @@ describe("saving", () => {
   })
 })
 
+describe("changes by others, while a batch rehearses", () => {
+  /**
+   * Makes the change after the rehearsal has moved in a.ts, as it brings up the file to type.
+   * (It reads a.ts to bring it up for the `move`, to find the line, then to bring it up again.)
+   */
+  function changeDuringRehearsal(editor: ReturnType<typeof setup>["editor"], change: () => void, read = 3) {
+    const getText = editor.getText.bind(editor)
+    let reads = 0
+    editor.getText = async (file: string) => {
+      const text = await getText(file)
+      if (file === editor.resolvePath("a.ts") && ++reads === read) change()
+      return text
+    }
+  }
+
+  it("rehearses it again from the change, so it isn't played against the old text", async () => {
+    const { editor, controller } = setup({ "a.ts": "line1\nline2\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    changeDuringRehearsal(editor, () => editor.otherEdit("a.ts", 0, 0, "// header\n"))
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
+    // Line 2 is no longer the line the agent was shown there.
+    expect(report.rejected?.error.kind).toBe("line_not_seen")
+    await advance(2000)
+    expect(editor.text("a.ts")).toBe("// header\nline1\nline2\n")
+  })
+
+  it("plays it from the change when the change doesn't affect it", async () => {
+    const { editor, controller } = setup({ "a.ts": "line1\nline2\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    changeDuringRehearsal(editor, () => editor.otherEdit("a.ts", 12, 0, "// footer\n"))
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
+    expect(report.rejected).toBeUndefined()
+    expect(report.submitted).toEqual({ id: 1, status: "playing" })
+    await expect(controller.read("a.ts").then((c) => c.lines.map((l) => l.text))).resolves.toEqual(["line1", "line2X", "// footer"])
+    await until(controller.step([]))
+    expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
+  })
+
+  it("lets the agent move to a line a rejection showed it, after a change the editor didn't report", async () => {
+    const { editor, controller } = setup({ "a.ts": "one\ntwo\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    // Changed with no event, as on disk while the document is closed.
+    editor.files.set(editor.resolvePath("a.ts"), "zero\none\ntwo\n")
+    const first = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }]))
+    expect(first.rejected?.error.kind).toBe("line_not_seen")
+    const again = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }]))
+    expect(again.rejected).toBeUndefined()
+  })
+
+  // Read before the change, the old text is looked up after the editor's lines followed it: the
+  // rehearsal makes lines of its own for it, and the editor keeps those it knows.
+  it.each([1, 2])("plays it from the change when the change doesn't affect it, whichever read it follows (%i)", async (read) => {
+    const { editor, controller } = setup({ "a.ts": "line1\nline2\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    changeDuringRehearsal(editor, () => editor.otherEdit("a.ts", 12, 0, "// footer\n"), read)
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
+    expect(report.rejected).toBeUndefined()
+    await until(controller.step([]))
+    expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
+  })
+})
+
 describe("changes by others, while batches are queued", () => {
+  it("knows the lines such a change makes, as read, in the batches rehearsed after it", async () => {
+    const { editor, controller } = setup({ "a.ts": "", "b.ts": "one\ntwo\n" })
+    await controller.start()
+    await controller.read("b.ts")
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "abcdefghij▌" }]))
+    await advance(200)
+    editor.otherEdit("b.ts", 4, 0, "inserted\n")
+    const content = await controller.read("b.ts")
+    expect(content.lines[1]).toEqual({ number: 2, text: "inserted" })
+    const report = await until(controller.step([{ move: { file: "b.ts", line: 2, at: "ins▌erted" } }]))
+    expect(report.rejected).toBeUndefined()
+    expect(report.batches).toMatchObject([{ id: 1, status: "completed" }])
+  })
+
   it("rehearses the queued batches from a change that didn't interrupt them", async () => {
     const { editor, controller } = setup({ "a.ts": "hello\nworld\n" })
     await controller.start()
@@ -1384,5 +1724,81 @@ describe("changes by others, while batches are queued", () => {
     const first = await until(queued)
     const rest = await until(controller.step([]))
     expect([...first.batches, ...rest.batches].map((b) => b.status)).toEqual(["interrupted", "discarded"])
+  })
+})
+
+describe("involves", () => {
+  it("covers the session's working directory and the files it reads, nothing else", async () => {
+    const { controller } = setup({ "/elsewhere/notes.txt": "a", "/other/read.ts": "b" })
+    const abs = (p: string) => nodePath.resolve(p)
+    expect(controller.involves(abs("/work/x.ts"))).toBe(false)
+    await controller.start(undefined, abs("/work"))
+    expect(controller.involves(abs("/work/x.ts"))).toBe(true)
+    expect(controller.involves(abs("/elsewhere/notes.txt"))).toBe(false)
+    await controller.read(abs("/other/read.ts"))
+    expect(controller.involves(abs("/other/read.ts"))).toBe(true)
+  })
+
+  it("covers a file a queued batch goes to without editing it", async () => {
+    const { controller } = setup({ "/other/empty.ts": "" })
+    const abs = (p: string) => nodePath.resolve(p)
+    await controller.start(undefined, abs("/work"))
+    controller.pause()
+    await controller.step([{ move: { file: abs("/other/empty.ts"), line: 1, to: "line_end" } }])
+    expect(controller.involves(abs("/other/empty.ts"))).toBe(true)
+  })
+})
+
+describe("ending", () => {
+  it("keeps the session and its batches when `end` times out, and ends it when called again", async () => {
+    const { editor, controller } = setup({ "a.ts": "" }, { maxBlockMs: 1000 })
+    await controller.start()
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "abcdefghijklmnopqrst▌" }]))
+    const first = await until(controller.end("done"))
+    expect(first.waiting).toBe(true)
+    expect(controller.isActive).toBe(true)
+    await advance(3000)
+    const last = await until(controller.end("done"))
+    expect(last.waiting).toBeUndefined()
+    expect(last.batches).toMatchObject([{ id: 1, status: "completed" }])
+    expect(controller.isActive).toBe(false)
+    expect(editor.text("a.ts")).toBe("abcdefghijklmnopqrst")
+  })
+})
+
+describe("ending by the programmer", () => {
+  it("reports the batch they cut off in the final report", async () => {
+    const { editor, controller } = setup({ "a.ts": "" })
+    await controller.start()
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "abcdefghij▌" }]))
+    const listened = track(controller.listen())
+    await advance(400)
+    controller.endSession()
+    await advance(100)
+    expect(listened.done).toBe(true)
+    expect(listened.value!.events).toEqual([{ kind: "end" }])
+    expect(listened.value!.batches).toMatchObject([{ id: 1, status: "interrupted" }])
+    const typed = editor.text("a.ts")
+    expect(typed.length).toBeGreaterThan(0)
+    expect(listened.value!.batches[0]!.unplayed).toEqual([{ type: "abcdefghij".slice(typed.length) + "▌" }])
+    expect(controller.isActive).toBe(false)
+  })
+})
+
+describe("session identity", () => {
+  it("changes with each start, before anything happens in the session, and stays after it ends", async () => {
+    const { controller } = setup()
+    expect(controller.sessionId).toBe(0)
+    const started: number[] = []
+    controller.onSessionStart = () => started.push(controller.sessionId)
+    await controller.start()
+    expect(started).toEqual([1])
+    await expect(controller.start()).rejects.toMatchObject({ code: "session_active" })
+    expect(controller.sessionId).toBe(1)
+    await until(controller.end())
+    expect(controller.isActive).toBe(false)
+    expect(controller.sessionId).toBe(1)
+    await controller.start()
+    expect(started).toEqual([1, 2])
   })
 })

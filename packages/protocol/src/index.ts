@@ -111,7 +111,9 @@ function markerCount(text: string): number {
 
 export type Turn = "agent" | "user"
 
-export type BatchStatus = "completed" | "interrupted" | "failed" | "discarded"
+export const BATCH_STATUSES = ["completed", "interrupted", "failed", "discarded"] as const
+
+export type BatchStatus = (typeof BATCH_STATUSES)[number]
 
 export type ErrorKind =
   | "no_line"
@@ -203,6 +205,7 @@ export type Report = {
   /**
    * The batch this `step` was given, if it wasn't queued: played in memory, from where the queued
    * batches leave off, its action `index` (from 1) would fail. `code` is how the code would read then.
+   * In another call's report only when the step's report was lost to a cancellation.
    */
   rejected?: { index: number; action: Action; error: BatchError; code?: Code }
   events: Event[]
@@ -219,6 +222,8 @@ export type FileContent = {
   lines: { number: number; text: string }[]
   /** Present when the lines reach the end of the file: whether a newline ends its last line. */
   end?: { final_newline: boolean }
+  /** Present when the lines were cut off, before `to_line` or the end of the file: where to read on from. */
+  next_line?: number
 }
 
 export type ToolErrorCode = "no_session" | "session_active" | "no_editor" | "cancelled" | "invalid_arguments"

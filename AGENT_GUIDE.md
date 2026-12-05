@@ -295,6 +295,10 @@ type_fast ";▌"
   you can `read` right after a `step` returns, and its line numbers are the
   ones your next batch starts from. It also shows the programmer's unsaved
   changes, which your own file tools don't see.
+- **Long files and lines come cut.** A `read` of a long file stops where it
+  says, to `read` on from there. A very long line, like minified code, is
+  shown cut, with a note in brackets of how much is left out at each cut end:
+  the note isn't code, so never copy it into a spot or span.
 - **Moves on your cursor's line need no `line`**: `{ to: "line_end" }`, or
   a spot on it. That's how you step past a close you've just typed on your
   cursor's line, even a line your batch made. A close on another line, like
@@ -343,7 +347,8 @@ type_fast ";▌"
   you need, even if you read them earlier in the conversation, because the
   programmer may have changed them since.
 - **When the task is done,** say so in a short summary and call `listen`. The
-  programmer may have more for you. If they say they're done, call `end`.
+  programmer may have more for you. If they say they're done, call `end`; if
+  it says your batches are still playing, call it again.
 - **When you receive an `end` event,** the session is over. Stop using the
   pair tools, give a brief summary in the conversation, and end your turn. The
   programmer is back to working with you as usual.

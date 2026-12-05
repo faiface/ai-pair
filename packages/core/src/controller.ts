@@ -5,10 +5,11 @@ import type { Action, BatchResult, Event, Excerpt, FileContent, Report, Turn } f
 import { actionKinds, CURSOR_MARKER, ToolError } from "@ai-pair/protocol"
 import { fileDiff } from "./diff"
 import { LineIds, type Sighting } from "./lines"
+import { withinFolder } from "./paths"
 import { agentPath, displayPath, Player, type Scene } from "./player"
 import type { AgentState, Change, CursorView, EditorPort, PanelPort, Ref, SharedSelection } from "./ports"
 import { followChange, rehearse, type Rehearsal } from "./rehearsal"
-import { fileLines } from "./text"
+import { clipLine, fileLines } from "./text"
 import { Timeline } from "./timeline"
 import { defaultTiming, withOverrides, type Timing, type TimingOverrides } from "./timing"
 
@@ -71,6 +72,8 @@ type Session = {
   latest: Map<string, string>
   timeline: Timeline
   running: boolean
+  /** A rejection put back by `restore`, to be reported again. */
+  rejected?: Report["rejected"]
   /** A `run` waiting for the programmer's go-ahead. */
   confirming?: { id: number; command: string; decide: (run: boolean) => void }
   /** Ended by the programmer; the final report hasn't been delivered yet. */
@@ -81,6 +84,9 @@ type Session = {
   seenCursor?: string
   /** The identities of the lines of the files in the editor. */
   lines: LineIds
+  /** Counts the changes to files; `changed`: the count at each file's last change. */
+  changes: number
+  changed: Map<string, number>
   /** For each file, the line the agent was last shown at each number, by its identity. */
   seen: Map<string, Map<number, number>>
 }
@@ -94,6 +100,11 @@ type Call = {
   reject: (error: unknown) => void
 }
 
+/** What a `read` returns at most: lines, characters, and characters of a line, which is cut beyond. */
+const MAX_READ_LINES = 2000
+const MAX_READ_CHARS = 100_000
+const MAX_READ_LINE = 4000
+
 const cancelled = () => new ToolError("cancelled", "The call was cancelled.")
 
 export class Controller {
@@ -101,6 +112,7 @@ export class Controller {
   private call: Call | null = null
   private chain: Promise<unknown> = Promise.resolve()
   private nextBatchId = 1
+  private sessions = 0
   private pauseReasons = new Set<string>()
   private speed = 1
   private lastPosted = ""
@@ -110,6 +122,9 @@ export class Controller {
     private readonly panel: PanelPort,
     private config: Config = defaultConfig,
   ) {}
+
+  /** Called as each session starts, before anything else can happen in it. */
+  onSessionStart?: () => void
 
   // ---- Tools -------------------------------------------------------------
 
@@ -155,9 +170,13 @@ export class Controller {
         ended: false,
         navigatorReady: false,
         lines,
+        changes: 0,
+        changed: new Map(),
         seen: new Map(),
       }
       this.session = s
+      this.sessions++
+      this.onSessionStart?.()
       this.lastPosted = ""
       this.panel.post({ type: "session", active: true, task })
       this.render()
@@ -172,9 +191,15 @@ export class Controller {
       if (actions.length === 0) return this.block("step", {}, signal)
       // Played in memory first, so what would fail is reported now, not when the batch plays.
       const rehearsal = s.stale || s.ended ? undefined : await this.rehearse(s, actions)
+      // Disconnected meanwhile: there's no session to queue it in.
+      if (this.session !== s) throw new ToolError("no_session", "The session has ended.")
       // An interruption arriving meanwhile discards it, like any batch planned without knowing about it.
       const current = rehearsal && !s.stale && !s.ended
-      if (current && rehearsal.result.status === "failed") return this.reject(s, actions, rehearsal)
+      if (current && rehearsal.result.status === "failed") {
+        // Cancelled meanwhile: nothing is taken, for the next call to report.
+        if (signal?.aborted) throw cancelled()
+        return this.reject(s, actions, rehearsal)
+      }
       const batch: Batch = { id: this.nextBatchId++, actions, state: "queued", after: rehearsal?.after }
       if (current) {
         s.queue.push(batch)
@@ -208,16 +233,23 @@ export class Controller {
       const text = planned ?? (await this.editor.getText(path))
       const { lines, finalNewline } = fileLines(text)
       const from = Math.max(1, fromLine ?? 1)
-      const to = Math.min(lines.length, toLine ?? lines.length)
+      const until = Math.min(lines.length, toLine ?? lines.length)
+      // At least one line; lines past the limits aren't returned, so they aren't seen either.
+      let to = Math.min(from - 1, until)
+      for (let chars = 0; to < until; to++) {
+        chars += Math.min(lines[to]!.length, MAX_READ_LINE) + 1
+        if (to >= from && (to - from + 1 >= MAX_READ_LINES || chars > MAX_READ_CHARS)) break
+      }
       const numbers = Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i)
       // As the queued batches leave the file, if they edit it.
       this.saw(s, planned !== undefined ? s.queue.at(-1)!.after!.lines : s.lines, { file: path, text, lines: numbers })
       const content: FileContent = {
         file: this.displayPath(s, path),
         dirty: await this.editor.isDirty(path),
-        lines: lines.slice(from - 1, to).map((text, i) => ({ number: from + i, text })),
+        lines: lines.slice(from - 1, to).map((text, i) => ({ number: from + i, text: clipLine(text, MAX_READ_LINE) })),
       }
       if (to === lines.length) content.end = { final_newline: finalNewline }
+      else if (to < until) content.next_line = to + 1
       return content
     })()
   }
@@ -240,7 +272,11 @@ export class Controller {
     if (!s) return
     s.finished.unshift(...report.batches)
     s.events.unshift(...report.events)
-    if (report.events.some(interrupting) || report.batches.some((b) => b.status !== "completed")) s.stale = true
+    // Like a failed batch: what the agent planned next didn't know of it.
+    if (report.rejected) s.rejected = report.rejected
+    if (report.events.some(interrupting) || report.batches.some((b) => b.status !== "completed") || report.rejected) s.stale = true
+    // The cursor it showed is shown again.
+    if (report.cursor) s.seenCursor = undefined
     this.update()
   }
 
@@ -273,6 +309,8 @@ export class Controller {
     if (s.scene.turn === "agent") {
       this.interrupt(s)
     } else {
+      // Ready again only once they pause again.
+      s.navigatorReady = false
       clearTimeout(s.navigatorTimer)
       s.navigatorTimer = setTimeout(() => {
         s.navigatorReady = true
@@ -291,9 +329,9 @@ export class Controller {
     const s = this.activeSession()
     if (!s) return
     const planned = s.queue.some((b) => b.after?.edits.has(file))
-    // Before recordEdit moves the editor's line identities, which the rehearsals' start from.
-    if (!planned) for (const b of s.queue) if (b.after) followChange(b.after, file, before, after, changes)
     this.recordEdit(s, file, before, after, changes, "other")
+    // After recordEdit moves the editor's line identities, which the rehearsals take.
+    if (!planned) for (const b of s.queue) if (b.after) followChange(b.after, file, after, changes)
     if (planned) {
       const e = s.events.find((e): e is EditEvent => e.kind === "edit" && e.file === file && e.diff === undefined)
       if (e) e.interrupted = true
@@ -304,6 +342,7 @@ export class Controller {
 
   /** Edits to a file are reported as one diff, as the programmer's if any of them was. */
   private recordEdit(s: Session, file: string, before: string, after: string, changes: Change[], by: EditEvent["by"]): void {
+    s.changed.set(file, ++s.changes)
     s.lines.of(file, before)
     for (const change of changes) {
       s.player.transform(file, change)
@@ -411,6 +450,8 @@ export class Controller {
   private confirm(s: Session, id: number, command: string): Promise<boolean> {
     const signal = s.timeline.signal
     return new Promise<boolean>((resolve) => {
+      // Interrupted before it asked: an abort listener added now would never fire.
+      if (signal.aborted) return resolve(false)
       const abort = () => resolve(false)
       s.confirming = {
         id,
@@ -435,6 +476,36 @@ export class Controller {
     return this.activeSession() !== null
   }
 
+  /**
+   * Whether the active session works with `file`: it's under the session's working directory, or
+   * the session has read it, played in it or plans to. The editor reports edits to these files even
+   * outside the workspace.
+   */
+  involves(file: string): boolean {
+    const s = this.activeSession()
+    if (!s) return false
+    const { root, cursor, point } = s.scene
+    return (
+      (root !== undefined && withinFolder(root, file) !== undefined) ||
+      s.lines.has(file) ||
+      s.seen.has(file) ||
+      s.baselines.has(file) ||
+      cursor?.file === file ||
+      point?.file === file ||
+      s.queue.some((b) => {
+        const after = b.after
+        if (!after) return false
+        const { cursor, point } = after.scene
+        return after.edits.has(file) || after.lines.has(file) || cursor?.file === file || point?.file === file
+      })
+    )
+  }
+
+  /** Identifies the current session, ended or not: changes with each `start`; 0 before the first. */
+  get sessionId(): number {
+    return this.sessions
+  }
+
   get isPaused(): boolean {
     return this.pauseReasons.size > 0
   }
@@ -453,10 +524,21 @@ export class Controller {
     return run
   }
 
-  /** Plays a batch in memory, from where the queued batches leave off, or the editor as it is. */
-  private rehearse(s: Session, actions: Action[]): ReturnType<typeof rehearse> {
-    const from = s.queue.at(-1)?.after ?? { scene: s.scene, texts: new Map(), lines: s.lines, edits: new Set<string>() }
-    return rehearse(this.editor, this.config, from, actions, (file, line, id) => s.seen.get(file)?.get(line) === id)
+  /**
+   * Plays a batch in memory, from where the queued batches leave off, or the editor as it is. A
+   * change to a file it played in, arriving meanwhile, wasn't followed: it plays again, from the
+   * change, a few times at most. Undefined if it never played without one.
+   */
+  private async rehearse(s: Session, actions: Action[]): Promise<Awaited<ReturnType<typeof rehearse>> | undefined> {
+    for (let tries = 0; tries < 3; tries++) {
+      const from = s.queue.at(-1)?.after ?? { scene: s.scene, texts: new Map(), lines: s.lines, edits: new Set<string>() }
+      const since = s.changes
+      const r = await rehearse(this.editor, this.config, from, actions, (file, line, id) => s.seen.get(file)?.get(line) === id)
+      const { cursor, point } = r.after.scene
+      const files = [...r.read, cursor?.file, point?.file]
+      if (s.stale || this.session !== s || !files.some((f) => f !== undefined && (s.changed.get(f) ?? 0) > since)) return r
+    }
+    return undefined
   }
 
   /** Reports a batch that played in memory failed, without queuing it; nothing else changes. */
@@ -488,6 +570,8 @@ export class Controller {
    */
   private block(kind: Call["kind"], opts: { batch?: Batch; summary?: string }, signal?: AbortSignal): Promise<Report> {
     return new Promise((resolve, reject) => {
+      // Cancelled while it rehearsed its batch, which stays queued, like any cancelled call's.
+      if (signal?.aborted) return reject(cancelled())
       const call: Call = {
         kind,
         ...opts,
@@ -508,9 +592,9 @@ export class Controller {
   }
 
   private ready(call: Call, s: Session): boolean {
-    if (s.ended) return true
-    // An interrupted batch finishes promptly; wait for it, so the report says what was typed.
+    // An interrupted batch finishes promptly; wait for it, so the report says what was typed, even the final one.
     if (s.queue[0]?.state === "playing" && s.timeline.isInterrupted) return false
+    if (s.ended) return true
     switch (call.kind) {
       case "step":
         if (!call.batch) return s.queue.length === 0
@@ -518,7 +602,7 @@ export class Controller {
       case "end":
         return s.queue.length === 0
       case "listen":
-        if (s.finished.some((r) => r.status !== "completed")) return true
+        if (s.rejected || s.finished.some((r) => r.status !== "completed")) return true
         if (s.queue.length > 0) return false
         if (s.scene.turn === "agent") return s.events.some(interrupting)
         // The programmer's edits during their turn wait until they pause typing.
@@ -542,7 +626,8 @@ export class Controller {
       call.reject(new ToolError("no_session", "The session has ended."))
       return
     }
-    const closing = s.ended || call.kind === "end"
+    // An `end` that times out with batches still playing leaves the session open, to be called again.
+    const closing = s.ended || (call.kind === "end" && this.ready(call, s))
     const report = this.snapshot(s, call.batch, timedOut && !closing)
     if (closing) {
       this.close(s)
@@ -610,8 +695,12 @@ export class Controller {
     s.latest = new Map()
     s.stale = false
     s.navigatorReady = false
+    // A pause in edits already reported doesn't make the next ones ready.
+    clearTimeout(s.navigatorTimer)
 
     const report: Report = { batches, events, turn: s.scene.turn }
+    if (s.rejected) report.rejected = s.rejected
+    s.rejected = undefined
     const b = submitted
     if (b && b.state !== "done") report.submitted = { id: b.id, status: b.state }
     if (waiting) report.waiting = true

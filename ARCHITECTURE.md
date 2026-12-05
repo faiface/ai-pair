@@ -68,12 +68,19 @@ file:
 }
 ```
 
-The file is removed on deactivation.
+The file is removed on deactivation. It's written to a temporary name that
+doesn't end in `.json`, then renamed into place, so a relay never reads half a
+file; the folder is made `0700`, even if it existed. As a window starts, it
+removes the files of windows whose process is gone (a crash leaves them
+behind), using the same liveness check as the relay, and only when nothing
+listens on the file's port either: a window in another pid namespace, like a
+sandboxed editor, looks gone by its pid.
 
 **The relay finds its window lazily**, when a session starts, not at launch. The
 editor may be opened after the harness. To find the window it:
 
-1. Reads all discovery files and drops stale ones (the process is gone).
+1. Reads all discovery files and drops stale ones (the process is gone), and
+   any that isn't a window's (a field missing or of the wrong type).
 2. Finds the agent's working directory: the first of these that a window's
    workspace folder contains. Harnesses don't all start MCP servers in the
    project (Codex's app and IDE extension start them in `/` or in their own
@@ -83,7 +90,8 @@ editor may be opened after the harness. To find the window it:
    - the relay's working directory.
 3. Picks the window whose workspace folder contains it (the longest match). On
    a tie, it picks the most recently focused.
-4. Connects and authenticates with the token and protocol version.
+4. Checks the window's protocol version in its file, then connects, and the
+   two sides prove to each other that they know the window's token (below).
 
 If no window matches, `start` fails with a clear message: "Open
 `/Users/me/projects/todo-app` in VS Code with the extension installed."
@@ -91,12 +99,52 @@ If no window matches, `start` fails with a clear message: "Open
 **Relay ↔ extension messages** are JSON-RPC over the WebSocket, mirroring the
 MCP tool calls one to one:
 
-- `hello { token, protocolVersion }`: the handshake, rejected on a mismatch.
+- The handshake, in which the token itself never crosses the wire:
+  - `hello { protocolVersion, nonce }` from the relay, nothing secret in it,
+    so an editor of another version can say so (`rejected`, with a "Protocol
+    version mismatch" reason) before anything else.
+  - `challenge { nonce, proof }` from the editor: its own fresh nonce, and
+    `HMAC-SHA256(token, "ai-pair editor <relay nonce> <editor nonce>")`.
+  - `auth { proof }` from the relay, only once it has checked the editor's
+    proof: the same HMAC with `relay` in place of `editor`.
+  - `welcome` from the editor, once it has checked the relay's proof.
+
+  Nonces are 32 random bytes in hex, fresh for every connection, so a proof
+  can't be replayed; the role in each MAC keeps one side's proof from being
+  reflected as the other's. Proofs are compared in constant time. The relay
+  sends no call, and accepts no `welcome`, before the editor has proved
+  itself, so a program that took over the port of a window that is gone
+  learns nothing from the relay; the relay tries the next window instead.
+  This guards the token on the wire and against stale ports, not against
+  other processes of the same user, which can read the 0600 discovery file.
 - `call { id, tool, args }` → `result { id, … }` or `error { id, … }`.
 - `cancel { id }`: forwarded when the harness cancels a tool call, for example
   when the programmer presses Esc in the harness.
 - `return { report }`: a report that arrived for a call the relay had already
   cancelled, handed back to be delivered again (see below).
+
+**The extension trusts nothing before the token.** Until a relay authenticates,
+it accepts only a well-formed `hello` and then `auth`, checked cheaply;
+anything else, or a wrong proof, gets `rejected` and the connection closes.
+Once rejected, nothing more the relay sends is read, even what was already on
+its way; the connection is closed gracefully, so the reason arrives, and cut
+off if it's still open a second later. Before authentication, a frame over
+4 KB is refused as it arrives, before it's buffered or parsed; `welcome`
+raises the connection's limit to `aiPair.maxMessageMB` (16 MB by default). A
+larger message after that closes the connection with code 1009, and the relay tells the agent
+the session ended because of that setting.
+
+**Only relays connect.** An upgrade carrying an `Origin` header is refused
+(403): relays never send one, and browsers always do, so a web page can't even
+try the handshake. At most 8 connections may be waiting to authenticate; more
+are refused (503) until one authenticates or closes.
+
+**A bad message from an authenticated relay doesn't end the session.** A
+malformed call gets an `invalid_arguments` error for its ID, an unknown tool
+gets the same, and any other malformed message is dropped. The one exception
+is a call reusing the ID of a pending one, which means the relay is broken: the
+extension rejects and closes, and the relay fails the pending calls with the
+reason it gave.
 
 **Cancelling a call doesn't affect the session.** A cancelled `step` has
 already queued its batch, and its outcome is reported on the next call.
@@ -111,7 +159,11 @@ ordered, so this happens before the agent's next call arrives.
 
 **Paths are relative to the agent's working directory.** The relay sends the
 working directory it found with `start`, and the session resolves and reports
-paths relative to it, which may be a subfolder of the workspace.
+paths relative to it, which may be a subfolder of the workspace. It must be
+inside a workspace folder (compared by real path, as the relay matches them):
+the session reports edits under it, so one outside, like the home folder,
+would report the programmer's private files. The editor ignores one outside,
+and paths are then relative to the first workspace folder.
 
 ## Sessions
 
@@ -126,15 +178,30 @@ A **session**:
 - **ends** when:
   - the programmer presses End session in the panel, or
   - the agent calls `end` (e.g. the programmer said they're done), or
-  - the relay disconnects (the harness exited), or
+  - the relay that started it disconnects (the harness exited), or
   - the window closes.
 - **belongs to one window**, and a window has at most one session at a time. A
   `start` while another session is active in that window is rejected.
+- **belongs to the relay connection that started it**, and only to that
+  session. The relay may still collect the final report of its session after
+  it ended, but a later session, even one started without it (the demo), isn't
+  its: its calls there fail with `no_session`, and its disconnecting doesn't
+  end it.
 
 Outside a session, pair tools other than `start` fail with `no_session`, so an
 agent can't accidentally drive the editor when the programmer isn't pairing.
 The programmer's edits between sessions aren't tracked. A new session starts
 fresh, and the agent should re-read what it needs.
+
+**Edits outside the workspace stay private.** During a session, the
+programmer's edits in any workspace folder are reported. Outside them, only
+edits to files the session works with are: under the agent's working
+directory, or files it has read, typed in or plans to. A note or a `.env` open
+from elsewhere never reaches the agent, unless the agent reads or edits it.
+Outside a session the extension keeps no copy of any document and reads none
+as the programmer types; it copies the open ones as a session starts. Only
+documents of files count: a diff's other side (from git, say) with the same
+path is never read, edited or drawn in.
 
 The panel keeps each session's narration history. Between sessions it shows
 "No active session", and how to start one.

@@ -109,10 +109,22 @@ step("Publishing to the Marketplace")
 try {
   run("vsce", ["publish", "--packagePath", vsix])
 } catch {
-  // Nothing has left this machine: take the commit and tag back, keeping the changes.
-  run("git", ["tag", "-d", tag], { stdio: "ignore" })
-  if (committed) run("git", ["reset", "--soft", "HEAD~1"])
-  fail(`Publishing failed; the commit and tag are undone, the bump is kept. Fix it, then: npm run release -- ${version}`)
+  // vsce can fail after the upload went through (a timeout, say), and a version can't be published
+  // twice: so nothing is undone here. The Marketplace may also take a while to list a new version.
+  let listed = false
+  try {
+    listed = JSON.parse(read("vsce", ["show", `${publisher}.${name}`, "--json"])).versions?.some((v) => v.version === version) === true
+  } catch {
+    // Can't tell.
+  }
+  // Back to before the release, with the changelog's edits kept: the bump goes, or the checks above
+  // would refuse to start again.
+  const undo = `git tag -d ${tag}${committed ? ` && git reset --soft HEAD~1 && git checkout HEAD -- ${MANIFEST} package-lock.json` : ""}`
+  fail(
+    listed
+      ? `vsce reported a failure, but ${version} is on the Marketplace. The commit and tag are kept. Finish with:\n  git push origin main ${tag}\n  gh release create ${tag} ${vsix} --title ${version} --notes-file <its changelog section>`
+      : `Publishing failed, or may have: ${version} isn't listed on the Marketplace yet. The commit and tag are kept. Check with: vsce show ${publisher}.${name}\n  Published after all: finish with git push origin main ${tag}, then gh release create.\n  Not published: undo with ${undo}, fix it, then: npm run release -- ${version}`,
+  )
 }
 
 // Published: from here on, a failure is finished by hand.

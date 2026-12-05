@@ -164,20 +164,64 @@ function derailed(report: Report): boolean {
   return report.events.length > 0 || report.rejected !== undefined || report.batches.some((b) => b.status !== "completed")
 }
 
+/** What the demo left in each of its files when it last played in this window. */
+const left = new Map<string, string>()
+
+async function readText(uri: vscode.Uri): Promise<string | undefined> {
+  try {
+    return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))
+  } catch {
+    return undefined
+  }
+}
+
 export async function playDemo(controller: Controller, root: string): Promise<void> {
   if (controller.isActive) {
     void vscode.window.showWarningMessage("A pairing session is already active.")
     return
   }
   const server = vscode.Uri.file(path.join(root, SERVER))
+  const todos = vscode.Uri.file(path.join(root, TODOS))
+  // The demo starts over in its own files; anything else in them is the programmer's to keep.
+  // What the programmer sees: an open document's text, saved or not. Unsaved changes are theirs.
+  const open = (uri: vscode.Uri) =>
+    vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath === uri.fsPath)
+  const serverText = open(server)?.getText() ?? (await readText(server))
+  const todosText = open(todos)?.getText() ?? (await readText(todos))
+  const theirs =
+    open(server)?.isDirty ||
+    open(todos)?.isDirty ||
+    (serverText !== undefined && serverText !== INITIAL_SERVER && serverText !== left.get(server.fsPath)) ||
+    (todosText !== undefined && todosText !== "" && todosText !== left.get(todos.fsPath))
+  if (theirs) {
+    const answer = await vscode.window.showWarningMessage(
+      `The demo starts over in ${DIR}: it replaces server.ts and deletes todos.ts, which have changes. Replace them?`,
+      { modal: true },
+      "Replace",
+    )
+    if (answer !== "Replace") return
+  }
   await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.join(root, DIR)))
   await vscode.workspace.fs.writeFile(server, new TextEncoder().encode(INITIAL_SERVER))
   try {
-    await vscode.workspace.fs.delete(vscode.Uri.file(path.join(root, TODOS)))
+    await vscode.workspace.fs.delete(todos)
   } catch {
     // Not there yet.
   }
 
+  try {
+    await play(controller)
+  } finally {
+    // As the programmer will find them: saved or not, the editor's text is what they see.
+    for (const uri of [server, todos]) {
+      const doc = open(uri)
+      const text = doc ? doc.getText() : await readText(uri)
+      if (text !== undefined) left.set(uri.fsPath, text)
+    }
+  }
+}
+
+async function play(controller: Controller): Promise<void> {
   try {
     await controller.start("Demo: add a todos API to an Express app")
     const current = {}
@@ -190,7 +234,7 @@ export async function playDemo(controller: Controller, root: string): Promise<vo
     const report = await controller.step([])
     if (report.events.some((e) => e.kind === "end")) return
     if (derailed(report)) return await stopEarly(controller)
-    await controller.end(SUMMARY)
+    await end(controller, SUMMARY)
   } catch (e) {
     // The session was ended or replaced.
     console.error("AI Pair demo stopped:", e)
@@ -199,5 +243,10 @@ export async function playDemo(controller: Controller, root: string): Promise<vo
 
 async function stopEarly(controller: Controller): Promise<void> {
   await controller.step([{ say: "I'm a scripted demo, so I can't adapt to that. Let's stop here." }])
-  await controller.end()
+  await end(controller)
+}
+
+/** `end` waits for what's still queued, and says `waiting` if that takes too long (say, while paused): it's called again. */
+async function end(controller: Controller, summary?: string): Promise<void> {
+  while ((await controller.end(summary)).waiting && controller.isActive) {}
 }
