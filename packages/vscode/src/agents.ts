@@ -3,6 +3,7 @@
 // it can be tested on its own. See "Starting a session" in ARCHITECTURE.md.
 
 import { execFile } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
@@ -43,9 +44,21 @@ export const AGENTS: Agent[] = [
         editJson(claudeFile(host), ["mcpServers", SERVER], { type: "stdio", command, args: [], env: {} })
         return claudeFile(host)
       }
-      // `add` refuses a name that's taken, so a stale entry goes first.
+      // `add` refuses a name that's taken, so a stale entry goes first, and comes back if `add` fails.
+      const previous: unknown = readJson(claudeFile(host))?.mcpServers?.[SERVER]
       await run(host, cli, ["mcp", "remove", "--scope", "user", SERVER]).catch(() => {})
-      await run(host, cli, ["mcp", "add", "--scope", "user", SERVER, "--", command])
+      try {
+        await run(host, cli, ["mcp", "add", "--scope", "user", SERVER, "--", command])
+      } catch (e) {
+        if (previous !== undefined && readJson(claudeFile(host))?.mcpServers?.[SERVER] === undefined) {
+          try {
+            editJson(claudeFile(host), ["mcpServers", SERVER], previous)
+          } catch {
+            // The error that matters is the one from `add`.
+          }
+        }
+        throw e
+      }
       return "claude mcp add"
     },
   },
@@ -186,9 +199,34 @@ function readText(file: string): string | undefined {
   }
 }
 
+/**
+ * Writes beside the file and renames over it, so the agent never reads it half-written, and a
+ * failed write leaves it as it was. Through a symlink, the file it points to is replaced, so the
+ * link stays a link; the file keeps its mode (`~/.claude.json` holds credentials).
+ */
 function write(file: string, text: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, text)
+  let target = file
+  try {
+    target = fs.realpathSync(file)
+  } catch {
+    // A new file.
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  let mode: number | undefined
+  try {
+    mode = fs.statSync(target).mode & 0o7777
+  } catch {
+    // A new file: the default mode.
+  }
+  const temp = `${target}.${process.pid}-${randomBytes(6).toString("hex")}.tmp`
+  try {
+    fs.writeFileSync(temp, text, { flag: "wx", mode: mode ?? 0o666 })
+    if (mode !== undefined) fs.chmodSync(temp, mode)
+    fs.renameSync(temp, target)
+  } catch (e) {
+    fs.rmSync(temp, { force: true })
+    throw e
+  }
 }
 
 function readJson(file: string): any {

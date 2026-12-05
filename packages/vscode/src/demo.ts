@@ -164,20 +164,59 @@ function derailed(report: Report): boolean {
   return report.events.length > 0 || report.rejected !== undefined || report.batches.some((b) => b.status !== "completed")
 }
 
+/** What the demo left in each of its files when it last played in this window. */
+const left = new Map<string, string>()
+
+async function readText(uri: vscode.Uri): Promise<string | undefined> {
+  try {
+    return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))
+  } catch {
+    return undefined
+  }
+}
+
 export async function playDemo(controller: Controller, root: string): Promise<void> {
   if (controller.isActive) {
     void vscode.window.showWarningMessage("A pairing session is already active.")
     return
   }
   const server = vscode.Uri.file(path.join(root, SERVER))
+  const todos = vscode.Uri.file(path.join(root, TODOS))
+  // The demo starts over in its own files; anything else in them is the programmer's to keep.
+  const serverText = await readText(server)
+  const todosText = await readText(todos)
+  const theirs =
+    (serverText !== undefined && serverText !== INITIAL_SERVER && serverText !== left.get(server.fsPath)) ||
+    (todosText !== undefined && todosText !== "" && todosText !== left.get(todos.fsPath))
+  if (theirs) {
+    const answer = await vscode.window.showWarningMessage(
+      `The demo starts over in ${DIR}: it replaces server.ts and deletes todos.ts, which have changes. Replace them?`,
+      { modal: true },
+      "Replace",
+    )
+    if (answer !== "Replace") return
+  }
   await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.join(root, DIR)))
   await vscode.workspace.fs.writeFile(server, new TextEncoder().encode(INITIAL_SERVER))
   try {
-    await vscode.workspace.fs.delete(vscode.Uri.file(path.join(root, TODOS)))
+    await vscode.workspace.fs.delete(todos)
   } catch {
     // Not there yet.
   }
 
+  try {
+    await play(controller)
+  } finally {
+    // As the programmer will find them: saved or not, the editor's text is what they see.
+    for (const uri of [server, todos]) {
+      const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath === uri.fsPath)
+      const text = doc ? doc.getText() : await readText(uri)
+      if (text !== undefined) left.set(uri.fsPath, text)
+    }
+  }
+}
+
+async function play(controller: Controller): Promise<void> {
   try {
     await controller.start("Demo: add a todos API to an Express app")
     const current = {}
