@@ -167,7 +167,10 @@ The session starts in the agent's turn, with no agent cursor until the first
 ### `end(summary?: string) -> Report`
 
 Ends the session. Anything still queued plays out first. `summary` is shown as
-the closing message in the narration panel. Returns the final report.
+the closing message in the narration panel. Returns the final report. If
+`MAX_BLOCK` elapses while batches are still playing, it returns with
+`waiting` and the session stays active: the agent calls `end` again, with
+its summary.
 
 ### `step(actions: Action[]) -> Report`
 
@@ -206,6 +209,12 @@ files that aren't open. The result is the
 file's name, whether it has unsaved changes, and its lines, numbered. Like a
 report's code, it says where the lines reach the end of the file, and whether
 a newline ends its last line. Does not block and does not deliver events.
+
+A long file comes in parts: a `read` returns at most 2,000 lines and about
+100,000 characters, and says where it was cut off (`next_line`), to `read` on
+from there. Only the lines returned count as shown. A line longer than 4,000
+characters is cut, with a note in brackets of how much is left out, like
+`[…1234 more characters]`; the note isn't part of the code.
 
 ## Actions
 
@@ -481,7 +490,8 @@ Internally, the editor produces a structured report, which the relay renders:
 type Report = {
   batches: BatchResult[]      // finished since the last report, in order
   submitted?: { id: number, status: "queued" | "playing" }  // step only, while unfinished
-  rejected?: {                // step only: the batch wasn't queued, because it would fail
+  rejected?: {                // a step's batch wasn't queued, because it would fail; on another
+                              // call only if that step's report was lost to a cancellation
     index: number             // of the action that would fail, from 1
     action: Action
     error: BatchError
@@ -525,6 +535,13 @@ type Code = {                 // the cursor marked with ▌ in its line
 }
 ```
 
+A line longer than 500 characters is cut in a report's code, around the
+cursor if it's on it, with a note in brackets at each cut end of how much is
+left out: `[1234 more characters…] ` before, ` […1234 more characters]` after.
+Lines quoted in errors and candidates are cut the same way at 200 characters,
+candidates around the text found. The notes aren't part of the code: text for
+a span is taken from between them.
+
 ## Events
 
 ```ts
@@ -557,7 +574,9 @@ edits near the agent cursor, may come later.)
 - `interrupt`: the Interrupt button.
 - `turn`: see [Turns](#turns).
 - `edit`: a file changed. Edits are coalesced per file into a single diff per
-  report. `by` says whether the programmer made them, or something else did: a
+  report. A change too large to diff quickly, or whose diff would be very
+  long, gets a one-line hunk header saying so instead, with how many lines
+  the file had before and after: the agent `read`s the file. `by` says whether the programmer made them, or something else did: a
   tool or a command writing to disk (including the agent's own), or a
   formatter when the file is saved. A diff with any edit by the programmer is
   theirs. A change by others to a file the playing or queued batches edit

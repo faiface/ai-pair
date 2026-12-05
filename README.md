@@ -153,6 +153,7 @@ code --install-extension ai-pair-*.vsix
 | `aiPair.agentName` | The name on the agent's cursor. |
 | `aiPair.timing` | Fine-tune any typing or pause duration, e.g. `{ "afterSelectMs": 900, "type": { "wordStartMs": 140 } }`. Every key is in [`timing.ts`](packages/core/src/timing.ts). |
 | `aiPair.confirmCommands` | Ask before each command the agent runs in the terminal (default on). Turned off, the agent's commands run without any prompt, not even its own. |
+| `aiPair.maxMessageMB` | The largest message the agent's connection may send the editor, in megabytes (default 16). A larger one ends the session, and the agent is told to ask you to raise this. A change applies when the agent next connects. |
 
 ## Troubleshooting
 

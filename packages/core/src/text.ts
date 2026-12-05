@@ -12,6 +12,34 @@ export function position(text: string, offset: number): Position {
   return { line, column: offset - lineStart + 1 }
 }
 
+/** Where `line` starts, and where its newline is, or the text ends; none past the last line. */
+export function lineBounds(text: string, line: number): { start: number; end: number } | undefined {
+  let start = 0
+  for (let l = 1; l < line; l++) {
+    const next = text.indexOf("\n", start)
+    if (next === -1) return undefined
+    start = next + 1
+  }
+  const end = text.indexOf("\n", start)
+  return { start, end: end === -1 ? text.length : end }
+}
+
+/**
+ * A line cut to `max` characters, around offset `at` in it, if it's longer: what's cut is noted
+ * at each end, in brackets, so it isn't taken for the code.
+ */
+export function clipLine(line: string, max: number, at = 0): string {
+  if (line.length <= max) return line
+  const start = Math.max(0, Math.min(at - Math.floor(max / 2), line.length - max))
+  const end = start + max
+  const head = start > 0 ? `[${start} more characters…] ` : ""
+  const tail = end < line.length ? ` […${line.length - end} more characters]` : ""
+  return head + line.slice(start, end) + tail
+}
+
+/** The longest a line is quoted in a message or a candidate's context. */
+export const MAX_QUOTED_LINE = 200
+
 export function splitLines(text: string): string[] {
   return text.split(/\r?\n/)
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { resolveSpan, resolveSpot } from "../src/places"
 import { applyChange } from "../src/lines"
+import { fileDiff } from "../src/diff"
 import { planTyping, readingTime } from "../src/typing"
 import { terminalText } from "../src/text"
 import { samePath, withinFolder, type PathStyle } from "../src/paths"
@@ -86,6 +87,22 @@ describe("places", () => {
     // The line is the one the spot is on, after a `before` that ends with a newline.
     expect(resolveSpot(text, { at: "b = 1\n▌", line: 3 })).toEqual({ ok: true, range: { start: 12, end: 12 } })
   })
+
+  it("counts text starting at a line's newline as on that line, also with CRLF and on a last line without one", () => {
+    expect(resolveSpan(text, { line: 1, text: "\nb" })).toEqual({ ok: true, range: { start: 5, end: 7 } })
+    const crlf = "a = 1\r\nb = 1\r\nc = 1"
+    expect(resolveSpan(crlf, { line: 1, text: "\r\nb" })).toEqual({ ok: true, range: { start: 5, end: 8 } })
+    expect(resolveSpan(crlf, { line: 2, text: "\r\nc" })).toEqual({ ok: true, range: { start: 12, end: 15 } })
+    expect(resolveSpot(crlf, { at: "c = 1▌", line: 3 })).toEqual({ ok: true, range: { start: 19, end: 19 } })
+    expect(resolveSpan(crlf, { line: 4, text: "c" })).toMatchObject({ ok: false, kind: "not_found", candidates: [{ line: 3 }] })
+  })
+
+  it("finds text on a line of a long file with many matches quickly", () => {
+    const long = Array.from({ length: 20_000 }, (_, i) => `  foo(bar(${i}), baz(x));`).join("\n") + "\n"
+    const started = performance.now()
+    expect(resolveSpan(long, { line: 19_999, text: "baz" })).toMatchObject({ ok: true })
+    expect(performance.now() - started).toBeLessThan(400)
+  })
 })
 
 describe("line identities", () => {
@@ -167,5 +184,28 @@ describe("typing", () => {
     expect(readingTime("Hi.", reading)).toBe(1000)
     expect(readingTime(Array(10).fill("word").join(" "), reading)).toBe(1800)
     expect(readingTime(Array(100).fill("word").join(" "), reading)).toBe(6000)
+  })
+})
+
+describe("diffs", () => {
+  const numbered = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i)).join("\n") + "\n"
+
+  it("shows a change as hunks", () => {
+    expect(fileDiff("a.ts", "a\nb\nc\n", "a\nB\nc\n")).toBe("@@ -1,3 +1,3 @@\n a\n-b\n+B\n c")
+  })
+
+  it("notes a change too large to show, quickly, to read the file instead", () => {
+    const before = numbered(5000, (i) => `line a ${i} ${Math.sin(i)}`)
+    const after = numbered(5000, (i) => `line b ${i} ${Math.cos(i)}`)
+    const started = performance.now()
+    const diff = fileDiff("a.ts", before, after)
+    expect(performance.now() - started).toBeLessThan(1000)
+    expect(diff).toBe("@@ -1,5000 +1,5000 @@ (too much changed to show: `read` the file)")
+  })
+
+  it("notes a change whose diff would be too long", () => {
+    const before = numbered(600, (i) => `line ${i} ${"x".repeat(60)}`)
+    const after = numbered(600, (i) => (i % 2 ? `changed ${i} ${"y".repeat(60)}` : `line ${i} ${"x".repeat(60)}`))
+    expect(fileDiff("a.ts", before, after)).toMatch(/^@@ -1,600 \+1,600 @@ \(too much changed/)
   })
 })

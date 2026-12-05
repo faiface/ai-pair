@@ -78,3 +78,5 @@ pair on…"). In Claude Code you can also run `/mcp__pair__start`.
 - `aiPair.timing`: fine-tune any typing or pause duration.
 - `aiPair.confirmCommands`: ask before each command the agent runs in the
   terminal (on by default).
+- `aiPair.maxMessageMB`: the largest message the agent's connection may send
+  the editor, in megabytes (16 by default). A larger one ends the session.

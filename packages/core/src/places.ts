@@ -2,7 +2,7 @@
 // text on a given line. See "Places" in PROTOCOL.md.
 
 import { CURSOR_MARKER, type Candidate, type ErrorKind } from "@ai-pair/protocol"
-import { lineText, position } from "./text"
+import { clipLine, lineBounds, lineText, MAX_QUOTED_LINE, position } from "./text"
 
 export type Range = { start: number; end: number }
 
@@ -26,8 +26,11 @@ function findAll(text: string, needle: string): number[] {
 
 function candidates(text: string, starts: number[]): Candidate[] {
   return starts.slice(0, MAX_CANDIDATES).map((start) => {
-    const { line } = position(text, start)
-    return { line, context: lineText(text, line).trim() }
+    const { line, column } = position(text, start)
+    // A long line is shown around the match.
+    const whole = lineText(text, line)
+    const indent = whole.length - whole.trimStart().length
+    return { line, context: clipLine(whole.trim(), MAX_QUOTED_LINE, column - 1 - indent) }
   })
 }
 
@@ -59,7 +62,9 @@ export function spanCandidates(text: string, find: string): Candidate[] {
  * where the text is. `found`: where each match is, anywhere; `what`: what's looked for, to say so.
  */
 function onLine(text: string, line: number, needle: string, found: number[], what: string): Resolution & { ok: false } | number {
-  const here = found.filter((at) => position(text, at).line === line)
+  // Matches starting on the line, up to its newline: as `position` puts them on it.
+  const bounds = lineBounds(text, line)
+  const here = bounds ? found.filter((at) => at >= bounds.start && at <= bounds.end) : []
   if (here.length === 1) return here[0]!
   if (here.length > 1) {
     return {
@@ -68,7 +73,7 @@ function onLine(text: string, line: number, needle: string, found: number[], wha
       message: `${JSON.stringify(needle)} occurs ${here.length} times on line ${line}; give more of the text around ${what}, to be unique on its line`,
     }
   }
-  const reads = `line ${line} reads ${JSON.stringify(lineText(text, line))}`
+  const reads = `line ${line} reads ${JSON.stringify(clipLine(lineText(text, line), MAX_QUOTED_LINE))}`
   if (found.length === 0) return { ok: false, kind: "not_found", message: `Text not found: ${JSON.stringify(needle)}; ${reads}` }
   return {
     ok: false,

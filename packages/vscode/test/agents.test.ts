@@ -51,6 +51,36 @@ describe("Claude Code", () => {
     ])
   })
 
+  it("puts the old entry back when the CLI fails to add the new one", async () => {
+    const cli = file(".local", "bin", process.platform === "win32" ? "claude.exe" : "claude")
+    put("", ".local", "bin", path.basename(cli))
+    const old = { type: "stdio", command: "/old/pair-mcp", args: [], env: { X: "1" } }
+    put(JSON.stringify({ numStartups: 3, mcpServers: { pair: old } }, null, 2), ".claude.json")
+    // Like the real CLI: `remove` takes the entry out of the file, and here `add` fails.
+    host.exec = async (_file, args) => {
+      if (args[1] === "remove") {
+        const json = JSON.parse(read(".claude.json"))
+        delete json.mcpServers.pair
+        put(JSON.stringify(json, null, 2), ".claude.json")
+      } else {
+        throw new Error("add failed")
+      }
+    }
+    await expect(agent("claude").setUp(host, LAUNCHER)).rejects.toThrow("add failed")
+    expect(JSON.parse(read(".claude.json"))).toEqual({ numStartups: 3, mcpServers: { pair: old } })
+  })
+
+  it.skipIf(process.platform === "win32")("edits a symlinked config through the link, keeping its mode", async () => {
+    put(`{ "numStartups": 3 }\n`, "dotfiles", "claude.json")
+    fs.chmodSync(file("dotfiles", "claude.json"), 0o600)
+    fs.symlinkSync(file("dotfiles", "claude.json"), file(".claude.json"))
+    await agent("claude").setUp(host, LAUNCHER)
+    expect(fs.lstatSync(file(".claude.json")).isSymbolicLink()).toBe(true)
+    expect(JSON.parse(read("dotfiles", "claude.json")).mcpServers.pair.command).toBe(LAUNCHER)
+    expect(fs.statSync(file("dotfiles", "claude.json")).mode & 0o777).toBe(0o600)
+    expect(fs.readdirSync(file("dotfiles"))).toEqual(["claude.json"])
+  })
+
   it("edits ~/.claude.json without it, keeping the rest", async () => {
     put(`{\n  "numStartups": 3,\n  "mcpServers": {\n    "other": { "command": "x" }\n  }\n}\n`, ".claude.json")
     const text = await setUpTwice("claude", ".claude.json")

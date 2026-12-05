@@ -1,6 +1,7 @@
 // The launcher for pair-mcp, and connecting it to the programmer's agents.
 // See "Starting a session" and "Distribution" in ARCHITECTURE.md.
 
+import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -19,15 +20,39 @@ function relayPath(extensionPath: string): string {
 export function writeLauncher(extensionPath: string): string {
   const bin = path.join(aiPairHome(), "bin")
   fs.mkdirSync(bin, { recursive: true })
-  const relay = relayPath(extensionPath)
-  if (process.platform === "win32") {
-    const launcher = path.join(bin, "pair-mcp.cmd")
-    fs.writeFileSync(launcher, `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${relay}" %*\r\n`)
-    return launcher
+  const launcher = path.join(bin, process.platform === "win32" ? "pair-mcp.cmd" : "pair-mcp")
+  const text = launcherScript(process.platform, process.execPath, relayPath(extensionPath))
+  // Every window writes it as it activates, so only when it changes, and never half-written for an
+  // agent starting it meanwhile.
+  let current: string | undefined
+  try {
+    current = fs.readFileSync(launcher, "utf8")
+  } catch {
+    // Not written yet.
   }
-  const launcher = path.join(bin, "pair-mcp")
-  fs.writeFileSync(launcher, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${relay}" "$@"\n`, { mode: 0o755 })
+  if (current === text) return launcher
+  const temp = `${launcher}.${process.pid}-${randomBytes(6).toString("hex")}.tmp`
+  try {
+    fs.writeFileSync(temp, text, { flag: "wx", mode: 0o755 })
+    fs.chmodSync(temp, 0o755)
+    fs.renameSync(temp, launcher)
+  } catch (e) {
+    fs.rmSync(temp, { force: true })
+    throw e
+  }
   return launcher
+}
+
+/** The launcher's text: runs `relay` with `node`, VS Code's own runtime, quoting both for the shell. */
+export function launcherScript(platform: NodeJS.Platform, node: string, relay: string): string {
+  if (platform === "win32") {
+    // Windows paths can't contain `"`; inside quotes, only `%` is still special to cmd.
+    const quoted = (s: string) => `"${s.replace(/%/g, "%%")}"`
+    return `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n${quoted(node)} ${quoted(relay)} %*\r\n`
+  }
+  // Nothing is special inside single quotes; a single quote itself ends them, is escaped, and reopens them.
+  const quoted = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+  return `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${quoted(node)} ${quoted(relay)} "$@"\n`
 }
 
 /**
