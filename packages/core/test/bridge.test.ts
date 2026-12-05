@@ -230,6 +230,62 @@ it("terminates a connection that sends a large frame before authenticating, with
   expect(replies).toEqual([])
 })
 
+it("cuts off a connection that hasn't authenticated after 5 s, not one that has", async () => {
+  const realTimeout = setTimeout
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    const idle = await connect()
+    const paired = await connect()
+    await authenticate(paired)
+    const closed = new Promise<number | string>((resolve) => {
+      idle.once("close", (code) => resolve(code))
+      realTimeout(() => resolve("still open"), 1000)
+    })
+    vi.advanceTimersByTime(4900)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(idle.readyState).toBe(WebSocket.OPEN)
+    vi.advanceTimersByTime(100)
+    // Terminated, without a close frame.
+    expect(await closed).toBe(1006)
+    expect(paired.readyState).toBe(WebSocket.OPEN)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+/** A relay that speaks WebSocket by hand, so it can leave the editor's close frame unanswered. */
+async function rawConnect(): Promise<net.Socket> {
+  const socket = net.connect(port, "127.0.0.1")
+  sockets.push({ terminate: () => socket.destroy() } as unknown as WebSocket)
+  await new Promise((resolve) => socket.once("connect", resolve))
+  socket.write(
+    "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  )
+  const response = await new Promise<string>((resolve) => socket.once("data", (data) => resolve(String(data))))
+  expect(response).toMatch(/^HTTP\/1\.1 101/)
+  return socket
+}
+/** A short text frame, masked with zeros as a client's must be masked. */
+const textFrame = (text: string) => Buffer.concat([Buffer.from([0x81, 0x80 | Buffer.byteLength(text), 0, 0, 0, 0]), Buffer.from(text)])
+
+it("cuts off a rejected relay that doesn't close its side, after about a second", async () => {
+  const socket = await rawConnect()
+  let received = ""
+  socket.on("data", (data) => (received += data.toString("latin1")))
+  const started = Date.now()
+  socket.write(textFrame("{"))
+  const outcome = await Promise.race([
+    new Promise((resolve) => socket.once("close", () => resolve("closed"))),
+    new Promise((resolve) => setTimeout(() => resolve("still open"), 3000)),
+  ])
+  expect(outcome).toBe("closed")
+  expect(Date.now() - started).toBeGreaterThanOrEqual(900)
+  // It got the reason, and the close frame it never answered.
+  expect(received).toContain('"type":"rejected"')
+  expect(received).toContain("\x88")
+})
+
 it("refuses connections from web pages", async () => {
   const ws = new WebSocket(`ws://127.0.0.1:${port}`, { origin: "https://example.com" })
   sockets.push(ws)
@@ -354,4 +410,31 @@ it("writes its discovery file privately, and prunes those of windows that are go
   }
   bridge.focused()
   expect(fs.readdirSync(dir).filter((f) => !f.endsWith(".json"))).toEqual([])
+})
+
+it.skipIf(process.platform === "win32")("replaces its discovery file whole, by renaming a new one over it", () => {
+  // A relay that opened the file before the rewrite reads all of the old one, never part of a new one.
+  const before = fs.readFileSync(bridge.file, "utf8")
+  const { ino } = fs.statSync(bridge.file)
+  const fd = fs.openSync(bridge.file, "r")
+  try {
+    bridge.focused()
+    expect(fs.statSync(bridge.file).ino).not.toBe(ino)
+    const buffer = Buffer.alloc(before.length + 100)
+    expect(buffer.toString("utf8", 0, fs.readSync(fd, buffer, 0, buffer.length, 0))).toBe(before)
+  } finally {
+    fs.closeSync(fd)
+  }
+  expect(JSON.parse(fs.readFileSync(bridge.file, "utf8")).lastFocused).toBeGreaterThanOrEqual(JSON.parse(before).lastFocused)
+})
+
+it.skipIf(process.platform === "win32")("replaces a link at its discovery file's path instead of writing through it", () => {
+  const victim = path.join(dir, "victim.txt")
+  fs.writeFileSync(victim, "untouched")
+  fs.rmSync(bridge.file)
+  fs.symlinkSync(victim, bridge.file)
+  bridge.focused()
+  expect(fs.readFileSync(victim, "utf8")).toBe("untouched")
+  expect(fs.lstatSync(bridge.file).isSymbolicLink()).toBe(false)
+  expect(JSON.parse(fs.readFileSync(bridge.file, "utf8")).token).toBe(token)
 })
