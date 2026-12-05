@@ -373,7 +373,8 @@ function listening(port: number | undefined): Promise<boolean> {
 
 /**
  * ws takes its limit once, for the whole connection; its receiver checks this field on each frame.
- * Not public API, so a ws without it keeps the handshake limit, and the tests catch that.
+ * Not public API, so a ws without it keeps the handshake limit, and the tests catch that. Hence ws
+ * is pinned to an exact version in package.json: change it only with the tests.
  */
 function raiseMaxPayload(ws: WebSocket, bytes: number): void {
   const receiver = (ws as unknown as { _receiver?: { _maxPayload?: number } })._receiver

@@ -172,6 +172,13 @@ it("applies a changed size limit to relays that authenticate later, not to those
   await expect(closed).resolves.toBe(1009)
 })
 
+it("runs on the exact ws it was tested with, since it raises the limit through a private field", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8"))
+  const installed = JSON.parse(fs.readFileSync(require.resolve("ws/package.json"), "utf8")).version
+  expect(manifest.dependencies.ws).toMatch(/^\d+\.\d+\.\d+$/)
+  expect(manifest.dependencies.ws).toBe(installed)
+})
+
 function call(ws: WebSocket, id: number, tool: string, args: Record<string, unknown> = {}): Promise<any> {
   const reply = new Promise((resolve) => {
     const on = (data: WebSocket.RawData) => {
