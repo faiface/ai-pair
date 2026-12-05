@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- The agent's connection and the editor now prove to each other that they
+  know the window's secret without sending it (protocol version 4: reload VS
+  Code and restart the agent after updating). A program that took over a
+  closed window's port learns nothing.
+- Web pages can't connect to the editor, few connections may wait to
+  authenticate, and a rejected connection can't go on to start a session.
+- A session belongs to the agent that started it: an agent still connected
+  after its session can't act in a later one, such as the demo, and its
+  disconnecting doesn't end it.
+- An agent's working directory outside the workspace is ignored, so it can't
+  widen which of your edits it hears about.
+- When a message is over `aiPair.maxMessageMB`, the agent is told so, rather
+  than that the window was reloaded.
+- Window files are written atomically, kept private, and those of crashed
+  windows are cleaned up; a malformed one no longer stops sessions starting.
+- No copy of your documents is kept, nor read on each keystroke, outside a
+  session.
+- The agent never works in a diff's git side of a file.
+- The agent's commands don't reuse a terminal in which you started something.
+- The `pair-mcp` launcher works from any install path, and is rewritten only
+  when it changes. Agent configuration files are written atomically, keeping
+  symlinks and permissions, and Claude Code keeps its old entry if setting up
+  fails.
+- The demo asks before replacing changes in its files.
+
 ## 0.1.0
 
 The first release.

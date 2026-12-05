@@ -68,12 +68,17 @@ file:
 }
 ```
 
-The file is removed on deactivation.
+The file is removed on deactivation. It's written to a temporary name that
+doesn't end in `.json`, then renamed into place, so a relay never reads half a
+file; the folder is made `0700`, even if it existed. As a window starts, it
+removes the files of windows whose process is gone (a crash leaves them
+behind), using the same liveness check as the relay.
 
 **The relay finds its window lazily**, when a session starts, not at launch. The
 editor may be opened after the harness. To find the window it:
 
-1. Reads all discovery files and drops stale ones (the process is gone).
+1. Reads all discovery files and drops stale ones (the process is gone), and
+   any that isn't a window's (a field missing or of the wrong type).
 2. Finds the agent's working directory: the first of these that a window's
    workspace folder contains. Harnesses don't all start MCP servers in the
    project (Codex's app and IDE extension start them in `/` or in their own
@@ -118,9 +123,20 @@ MCP tool calls one to one:
 
 **The extension trusts nothing before the token.** Until a relay authenticates,
 it accepts only a well-formed `hello` and then `auth`, checked cheaply;
-anything else, or a wrong proof, gets `rejected` and the connection closes. Messages are bounded by
+anything else, or a wrong proof, gets `rejected` and the connection closes.
+Once rejected, nothing more the relay sends is read, even what was already on
+its way; the connection is closed gracefully, so the reason arrives, and cut
+off if it's still open a second later. Before authentication, a frame over
+4 KB is cut off without being parsed (ws has buffered it by then: the limit
+saves the parse, not the memory). Messages are bounded by
 `aiPair.maxMessageMB` (16 MB by default), checked before they're read; a
-larger one closes the connection.
+larger one closes the connection with code 1009, and the relay tells the agent
+the session ended because of that setting.
+
+**Only relays connect.** An upgrade carrying an `Origin` header is refused
+(403): relays never send one, and browsers always do, so a web page can't even
+try the handshake. At most 8 connections may be waiting to authenticate; more
+are refused (503) until one authenticates or closes.
 
 **A bad message from an authenticated relay doesn't end the session.** A
 malformed call gets an `invalid_arguments` error for its ID, an unknown tool
@@ -142,7 +158,11 @@ ordered, so this happens before the agent's next call arrives.
 
 **Paths are relative to the agent's working directory.** The relay sends the
 working directory it found with `start`, and the session resolves and reports
-paths relative to it, which may be a subfolder of the workspace.
+paths relative to it, which may be a subfolder of the workspace. It must be
+inside a workspace folder (compared by real path, as the relay matches them):
+the session reports edits under it, so one outside, like the home folder,
+would report the programmer's private files. The editor ignores one outside,
+and paths are then relative to the first workspace folder.
 
 ## Sessions
 
@@ -157,10 +177,15 @@ A **session**:
 - **ends** when:
   - the programmer presses End session in the panel, or
   - the agent calls `end` (e.g. the programmer said they're done), or
-  - the relay disconnects (the harness exited), or
+  - the relay that started it disconnects (the harness exited), or
   - the window closes.
 - **belongs to one window**, and a window has at most one session at a time. A
   `start` while another session is active in that window is rejected.
+- **belongs to the relay connection that started it**, and only to that
+  session. The relay may still collect the final report of its session after
+  it ended, but a later session, even one started without it (the demo), isn't
+  its: its calls there fail with `no_session`, and its disconnecting doesn't
+  end it.
 
 Outside a session, pair tools other than `start` fail with `no_session`, so an
 agent can't accidentally drive the editor when the programmer isn't pairing.
@@ -171,7 +196,11 @@ fresh, and the agent should re-read what it needs.
 programmer's edits in any workspace folder are reported. Outside them, only
 edits to files the session works with are: under the agent's working
 directory, or files it has read, typed in or plans to. A note or a `.env` open
-from elsewhere never reaches the agent.
+from elsewhere never reaches the agent, unless the agent reads or edits it.
+Outside a session the extension keeps no copy of any document and reads none
+as the programmer types; it copies the open ones as a session starts. Only
+documents of files count: a diff's other side (from git, say) with the same
+path is never read, edited or drawn in.
 
 The panel keeps each session's narration history. Between sessions it shows
 "No active session", and how to start one.
