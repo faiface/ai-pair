@@ -360,10 +360,13 @@ export class Player {
     if ("delete" in action) {
       if (!s.cursor || !s.selection) return fail("no_selection", "Nothing is selected; `select` first.")
       const { file } = s.cursor
-      const { start, end } = s.selection
       playing.edited = true
       await editor.show(file)
       this.stage.lines.of(file, await editor.getText(file))
+      // An edit meanwhile interrupts; the selection, read only now, has followed it.
+      if (this.stage.pacing.isInterrupted) return { kind: "interrupted" }
+      if (!s.selection) return fail("no_selection", "Nothing is selected; `select` first.")
+      const { start, end } = s.selection
       this.clearPoint()
       s.cursor.offset = start
       s.selection = null

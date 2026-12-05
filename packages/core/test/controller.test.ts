@@ -1018,6 +1018,27 @@ describe("cancellation", () => {
   })
 })
 
+describe("deleting", () => {
+  it("doesn't delete when an edit arrives while it brings up the file", async () => {
+    const { editor, controller } = setup({ "a.ts": "0123456789\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    await until(controller.step([{ select: { file: "a.ts", line: 1, text: "456" } }]))
+    await until(controller.step([]))
+    const show = editor.show.bind(editor)
+    editor.show = async (file: string) => {
+      await show(file)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      editor.userEdit("a.ts", 0, 0, "AB")
+    }
+    const step = await until(controller.step([{ delete: true }]))
+    expect(step.submitted).toEqual({ id: 2, status: "playing" })
+    const report = await until(controller.listen())
+    expect(report.batches).toMatchObject([{ id: 2, status: "discarded", unplayed: [{ delete: true }] }])
+    expect(editor.text("a.ts")).toBe("AB0123456789\n")
+  })
+})
+
 describe("cancellation while rehearsing", () => {
   /** Holds the next `getText` until released, so a call can be cancelled while its batch rehearses. */
   function holdGetText(editor: ReturnType<typeof setup>["editor"]) {
