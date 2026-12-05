@@ -1,7 +1,7 @@
 // The editor side of the relay connection: a WebSocket server on localhost that forwards tool
 // calls to the controller, and the discovery file that lets relays find it.
 
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
@@ -9,7 +9,11 @@ import {
   BATCH_STATUSES,
   PROTOCOL_VERSION,
   ToolError,
+  handshakeNonce,
+  handshakeProof,
+  isHandshakeNonce,
   processAlive,
+  proofMatches,
   type Action,
   type Discovery,
   type EditorMessage,
@@ -172,6 +176,8 @@ export class Bridge {
     let authenticated = false
     /** Rejected: nothing it sends counts any more, while its connection closes. */
     let closing = false
+    /** The handshake's nonces, once the relay has said hello. */
+    let challenge: { relay: string; editor: string } | undefined
     const calls = new Map<number, AbortController>()
     const send = (m: EditorMessage) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m))
@@ -203,15 +209,27 @@ export class Bridge {
         value = undefined
       }
       if (!authenticated) {
-        // Only a cheap check before the token is: deeper validation would let any local process make us work.
-        if (!hello(value)) {
+        // Only cheap checks before the relay has proved it knows the token: deeper validation
+        // would let any local process make us work.
+        if (!challenge) {
+          if (!object(value) || value.type !== "hello" || typeof value.protocolVersion !== "number") {
+            reject("Invalid pairing message.")
+          } else if (value.protocolVersion !== PROTOCOL_VERSION) {
+            // Before anything else, so a relay of any version, old or new, learns why.
+            reject(
+              `Protocol version mismatch (editor ${PROTOCOL_VERSION}, relay ${value.protocolVersion}). The extension was updated: reload the VS Code window and restart the agent.`,
+            )
+          } else if (!isHandshakeNonce(value.nonce)) {
+            reject("Invalid pairing message.")
+          } else {
+            challenge = { relay: value.nonce, editor: handshakeNonce() }
+            const proof = handshakeProof(this.token, "editor", challenge.relay, challenge.editor)
+            send({ type: "challenge", nonce: challenge.editor, proof })
+          }
+        } else if (!object(value) || value.type !== "auth") {
           reject("Invalid pairing message.")
-        } else if (!this.tokenMatches(value.token)) {
+        } else if (!proofMatches(handshakeProof(this.token, "relay", challenge.relay, challenge.editor), value.proof)) {
           reject("Authentication failed.")
-        } else if (value.protocolVersion !== PROTOCOL_VERSION) {
-          reject(
-            `Protocol version mismatch (editor ${PROTOCOL_VERSION}, relay ${value.protocolVersion}). The extension was updated: reload the VS Code window and restart the agent.`,
-          )
         } else {
           authenticated = true
           this.unauthenticated--
@@ -311,13 +329,6 @@ export class Bridge {
         throw new ToolError("invalid_arguments", `Unknown tool: ${String(tool)}`)
     }
   }
-
-  private tokenMatches(token: unknown): boolean {
-    if (typeof token !== "string") return false
-    const a = Buffer.from(token)
-    const b = Buffer.from(this.token)
-    return a.length === b.length && timingSafeEqual(a, b)
-  }
 }
 
 function size(data: WebSocket.RawData): number {
@@ -330,10 +341,6 @@ function realpath(p: string): string {
   } catch {
     return p
   }
-}
-
-function hello(value: unknown): value is Extract<RelayMessage, { type: "hello" }> {
-  return object(value) && value.type === "hello" && typeof value.token === "string" && typeof value.protocolVersion === "number"
 }
 
 function object(value: unknown): value is Record<string, unknown> {

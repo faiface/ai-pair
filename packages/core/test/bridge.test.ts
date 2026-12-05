@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, expect, it } from "vitest"
 import WebSocket from "ws"
-import { PROTOCOL_VERSION } from "@ai-pair/protocol"
+import { PROTOCOL_VERSION, handshakeNonce, handshakeProof } from "@ai-pair/protocol"
 import { Bridge } from "../src/bridge"
 import { Controller } from "../src/controller"
 import { FakeEditor, FakePanel, testConfig } from "./fake"
@@ -37,9 +37,20 @@ async function connect(): Promise<WebSocket> {
 function message(ws: WebSocket): Promise<unknown> {
   return new Promise((resolve) => ws.once("message", (data) => resolve(JSON.parse(String(data)))))
 }
-async function authenticate(ws: WebSocket): Promise<void> {
+/** Says hello as a relay, and returns the editor's challenge, checked, and the nonces. */
+async function hello(ws: WebSocket): Promise<{ relay: string; editor: string }> {
+  const relay = handshakeNonce()
   const reply = message(ws)
-  ws.send(JSON.stringify({ type: "hello", token, protocolVersion: PROTOCOL_VERSION }))
+  ws.send(JSON.stringify({ type: "hello", protocolVersion: PROTOCOL_VERSION, nonce: relay }))
+  const challenge = (await reply) as { type: string; nonce: string; proof: string }
+  expect(challenge.type).toBe("challenge")
+  expect(challenge.proof).toBe(handshakeProof(token, "editor", relay, challenge.nonce))
+  return { relay, editor: challenge.nonce }
+}
+async function authenticate(ws: WebSocket): Promise<void> {
+  const nonces = await hello(ws)
+  const reply = message(ws)
+  ws.send(JSON.stringify({ type: "auth", proof: handshakeProof(token, "relay", nonces.relay, nonces.editor) }))
   await expect(reply).resolves.toEqual({ type: "welcome" })
 }
 
@@ -55,11 +66,37 @@ it.each(["null", "[]", "42", '"hello"', "{", '{"type":"hello"}']) (
   },
 )
 
-it("rejects a well-formed hello with the wrong token", async () => {
+it("rejects a relay that can't prove it knows the token", async () => {
+  const ws = await connect()
+  const nonces = await hello(ws)
+  const reply = message(ws)
+  ws.send(JSON.stringify({ type: "auth", proof: handshakeProof("wrong", "relay", nonces.relay, nonces.editor) }))
+  await expect(reply).resolves.toEqual({ type: "rejected", reason: "Authentication failed." })
+})
+
+it("doesn't take its own proof back as the relay's", async () => {
+  const ws = await connect()
+  const nonces = await hello(ws)
+  const reply = message(ws)
+  ws.send(JSON.stringify({ type: "auth", proof: handshakeProof(token, "editor", nonces.relay, nonces.editor) }))
+  await expect(reply).resolves.toEqual({ type: "rejected", reason: "Authentication failed." })
+})
+
+it("tells a relay of another version why, even an old one that sends the token", async () => {
   const ws = await connect()
   const reply = message(ws)
-  ws.send(JSON.stringify({ type: "hello", token: "wrong", protocolVersion: PROTOCOL_VERSION }))
-  await expect(reply).resolves.toEqual({ type: "rejected", reason: "Authentication failed." })
+  ws.send(JSON.stringify({ type: "hello", token: "old", protocolVersion: 3 }))
+  await expect(reply).resolves.toMatchObject({ type: "rejected", reason: expect.stringMatching(/^Protocol version mismatch \(editor \d+, relay 3\)/) })
+})
+
+it.each([
+  { type: "hello", protocolVersion: PROTOCOL_VERSION, nonce: "short" },
+  { type: "call", id: 1, tool: "start", args: {} },
+])("rejects a handshake that skips a step %#", async (input) => {
+  const ws = await connect()
+  const reply = message(ws)
+  ws.send(JSON.stringify(input))
+  await expect(reply).resolves.toEqual({ type: "rejected", reason: "Invalid pairing message." })
 })
 
 it.each([
@@ -151,8 +188,7 @@ it("ignores whatever a rejected relay sends after its rejection", async () => {
   ws.on("message", (data) => replies.push(JSON.parse(String(data))))
   // Sent together, so they arrive before the editor's close frame reaches the relay.
   ws.send("{")
-  ws.send(JSON.stringify({ type: "hello", token, protocolVersion: PROTOCOL_VERSION }))
-  ws.send(JSON.stringify({ type: "call", id: 1, tool: "start", args: {} }))
+  ws.send(JSON.stringify({ type: "hello", protocolVersion: PROTOCOL_VERSION, nonce: handshakeNonce() }))
   await new Promise((resolve) => ws.once("close", resolve))
   expect(replies).toEqual([{ type: "rejected", reason: "Invalid pairing message." }])
   expect(controller.sessionId).toBe(0)

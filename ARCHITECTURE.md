@@ -83,7 +83,8 @@ editor may be opened after the harness. To find the window it:
    - the relay's working directory.
 3. Picks the window whose workspace folder contains it (the longest match). On
    a tie, it picks the most recently focused.
-4. Connects and authenticates with the token and protocol version.
+4. Checks the window's protocol version in its file, then connects, and the
+   two sides prove to each other that they know the window's token (below).
 
 If no window matches, `start` fails with a clear message: "Open
 `/Users/me/projects/todo-app` in VS Code with the extension installed."
@@ -91,7 +92,24 @@ If no window matches, `start` fails with a clear message: "Open
 **Relay ↔ extension messages** are JSON-RPC over the WebSocket, mirroring the
 MCP tool calls one to one:
 
-- `hello { token, protocolVersion }`: the handshake, rejected on a mismatch.
+- The handshake, in which the token itself never crosses the wire:
+  - `hello { protocolVersion, nonce }` from the relay, nothing secret in it,
+    so an editor of another version can say so (`rejected`, with a "Protocol
+    version mismatch" reason) before anything else.
+  - `challenge { nonce, proof }` from the editor: its own fresh nonce, and
+    `HMAC-SHA256(token, "ai-pair editor <relay nonce> <editor nonce>")`.
+  - `auth { proof }` from the relay, only once it has checked the editor's
+    proof: the same HMAC with `relay` in place of `editor`.
+  - `welcome` from the editor, once it has checked the relay's proof.
+
+  Nonces are 32 random bytes in hex, fresh for every connection, so a proof
+  can't be replayed; the role in each MAC keeps one side's proof from being
+  reflected as the other's. Proofs are compared in constant time. The relay
+  sends no call, and accepts no `welcome`, before the editor has proved
+  itself, so a program that took over the port of a window that is gone
+  learns nothing from the relay; the relay tries the next window instead.
+  This guards the token on the wire and against stale ports, not against
+  other processes of the same user, which can read the 0600 discovery file.
 - `call { id, tool, args }` → `result { id, … }` or `error { id, … }`.
 - `cancel { id }`: forwarded when the harness cancels a tool call, for example
   when the programmer presses Esc in the harness.
@@ -99,8 +117,8 @@ MCP tool calls one to one:
   cancelled, handed back to be delivered again (see below).
 
 **The extension trusts nothing before the token.** Until a relay authenticates,
-it accepts only a well-formed `hello`, checked cheaply; anything else gets
-`rejected` and the connection closes. Messages are bounded by
+it accepts only a well-formed `hello` and then `auth`, checked cheaply;
+anything else, or a wrong proof, gets `rejected` and the connection closes. Messages are bounded by
 `aiPair.maxMessageMB` (16 MB by default), checked before they're read; a
 larger one closes the connection.
 

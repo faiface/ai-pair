@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, expect, it } from "vitest"
 import { WebSocketServer, type WebSocket } from "ws"
-import { PROTOCOL_VERSION } from "@ai-pair/protocol"
+import { PROTOCOL_VERSION, handshakeNonce, handshakeProof } from "@ai-pair/protocol"
 import { EditorLink, findWindows } from "../src/link"
 
 let dir: string
@@ -33,6 +33,24 @@ async function window(name: string, focused: number, connected: (ws: WebSocket) 
   return server
 }
 
+const challenges = new WeakMap<WebSocket, { relay: string; editor: string }>()
+
+/**
+ * Plays the editor's side of the handshake for a window with `token`: a challenge answering hello,
+ * and a welcome, unless `welcome` is false, answering an auth with the right proof.
+ */
+function handshake(ws: WebSocket, message: any, welcome = true, token = "test"): void {
+  if (message.type === "hello") {
+    const nonces = { relay: message.nonce, editor: handshakeNonce() }
+    challenges.set(ws, nonces)
+    ws.send(JSON.stringify({ type: "challenge", nonce: nonces.editor, proof: handshakeProof(token, "editor", nonces.relay, nonces.editor) }))
+  } else if (message.type === "auth") {
+    const nonces = challenges.get(ws)!
+    expect(message.proof).toBe(handshakeProof(token, "relay", nonces.relay, nonces.editor))
+    if (welcome) ws.send(JSON.stringify({ type: "welcome" }))
+  }
+}
+
 function link(): EditorLink {
   // A short handshake, so endpoints that never welcome fail fast.
   const value = new EditorLink("/project", dir, 200)
@@ -58,7 +76,8 @@ it("cancels while awaiting welcome without sending the call or cancelling anothe
     welcome = () => ws.send(JSON.stringify({ type: "welcome" }))
     ws.on("message", (data) => {
       const message = JSON.parse(String(data))
-      if (message.type === "hello") receivedHello()
+      handshake(ws, message, false)
+      if (message.type === "auth") receivedHello()
       if (message.type === "call") {
         calls.push(message.args)
         ws.send(JSON.stringify({ type: "result", id: message.id, result: "accepted" }))
@@ -94,7 +113,7 @@ it.each(["silent", "rejected"])("closes a %s endpoint and falls back to a workin
     goodConnections++
     ws.on("message", (data) => {
       const message = JSON.parse(String(data))
-      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+      handshake(ws, message)
       if (message.type === "call") ws.send(JSON.stringify({ type: "result", id: message.id, result: "fallback" }))
     })
   })
@@ -120,7 +139,7 @@ it.each([false, true])("closes an in-progress handshake cleanly with reconnect=%
     fallbackConnections++
     ws.on("message", (data) => {
       const message = JSON.parse(String(data))
-      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+      handshake(ws, message)
       if (message.type === "call") ws.send(JSON.stringify({ type: "result", id: message.id, result: "reconnected" }))
     })
   })
@@ -143,7 +162,7 @@ it("tells pending calls why the editor rejected the connection after welcoming i
   await window("editor", 1, (ws) => {
     ws.on("message", (data) => {
       const message = JSON.parse(String(data))
-      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+      handshake(ws, message)
       if (message.type === "call") {
         ws.send(JSON.stringify({ type: "rejected", reason: "A call with this ID is already pending." }))
         ws.close()
@@ -160,7 +179,7 @@ it("names the setting when the editor refuses a message as too large", async () 
   await window("editor", 1, (ws) => {
     ws.on("message", (data) => {
       const message = JSON.parse(String(data))
-      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+      handshake(ws, message)
     })
     ws.on("error", () => {})
   }, 1024)
@@ -168,6 +187,47 @@ it("names the setting when the editor refuses a message as too large", async () 
     code: "no_editor",
     message: expect.stringContaining("aiPair.maxMessageMB"),
   })
+})
+
+it.each([
+  ["welcomes without a challenge", (ws: WebSocket, message: any) => {
+    if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+  }],
+  ["doesn't know the token", (ws: WebSocket, message: any) => handshake(ws, message, true, "stolen")],
+  ["replays the relay's nonce as its own", (ws: WebSocket, message: any) => {
+    if (message.type === "hello") ws.send(JSON.stringify({ type: "challenge", nonce: message.nonce, proof: "0".repeat(64) }))
+  }],
+])("trusts nothing on a window's port that %s, and falls back to the real editor", async (_, impostor) => {
+  const received: any[] = []
+  await window("impostor", 2, (ws) => {
+    ws.on("message", (data) => {
+      const message = JSON.parse(String(data))
+      received.push(message)
+      impostor(ws, message)
+    })
+  })
+  const real: any[] = []
+  await window("editor", 1, (ws) => {
+    ws.on("message", (data) => {
+      const message = JSON.parse(String(data))
+      real.push(message)
+      handshake(ws, message)
+      if (message.type === "call") ws.send(JSON.stringify({ type: "result", id: message.id, result: "real" }))
+    })
+  })
+  await expect(link().call("start", { task: "secret" })).resolves.toBe("real")
+  expect(received.map((m) => m.type)).toEqual(["hello"])
+  // The token never crosses the wire, even to the real editor.
+  expect(JSON.stringify([...received, ...real])).not.toContain("test")
+})
+
+it("explains a version mismatch from the discovery file, without connecting", async () => {
+  let connections = 0
+  await window("editor", 1, () => { connections++ })
+  const file = path.join(dir, "editor.json")
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), protocolVersion: PROTOCOL_VERSION - 1 }))
+  await expect(link().call("start", {})).rejects.toMatchObject({ code: "no_editor", message: expect.stringMatching(/^Protocol version mismatch/) })
+  expect(connections).toBe(0)
 })
 
 it("skips discovery files that aren't a window's", async () => {
@@ -180,7 +240,7 @@ it("skips discovery files that aren't a window's", async () => {
   await window("editor", 1, (ws) => {
     ws.on("message", (data) => {
       const message = JSON.parse(String(data))
-      if (message.type === "hello") ws.send(JSON.stringify({ type: "welcome" }))
+      handshake(ws, message)
       if (message.type === "call") ws.send(JSON.stringify({ type: "result", id: message.id, result: "found" }))
     })
   })

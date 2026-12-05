@@ -3,7 +3,17 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 import WebSocket from "ws"
-import { PROTOCOL_VERSION, processAlive, type Discovery, type EditorMessage, type ToolName } from "@ai-pair/protocol"
+import {
+  PROTOCOL_VERSION,
+  handshakeNonce,
+  handshakeProof,
+  isHandshakeNonce,
+  processAlive,
+  proofMatches,
+  type Discovery,
+  type EditorMessage,
+  type ToolName,
+} from "@ai-pair/protocol"
 
 export class RelayError extends Error {
   constructor(
@@ -192,8 +202,16 @@ export class EditorLink {
 
   private openWindow(window: Discovery, generation: number): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
+      if (window.protocolVersion !== PROTOCOL_VERSION) {
+        // Said before connecting: an editor of an older version would only call our hello invalid.
+        reject(new RelayError("no_editor", `Protocol version mismatch (editor ${window.protocolVersion}, relay ${PROTOCOL_VERSION}). The extension was updated: reload the VS Code window and restart the agent.`))
+        return
+      }
       const ws = new WebSocket(`ws://127.0.0.1:${window.port}`, { handshakeTimeout: this.handshakeMs })
       this.sockets.add(ws)
+      const relayNonce = handshakeNonce()
+      /** We've checked the editor's proof and sent ours: only now may it welcome us. */
+      let authenticated = false
       let welcomed = false
       let failed = false
       /** Why the editor ended the connection after welcoming it, if it said. */
@@ -215,7 +233,7 @@ export class EditorLink {
         return p
       }
       ws.on("open", () => {
-        ws.send(JSON.stringify({ type: "hello", token: window.token, protocolVersion: PROTOCOL_VERSION }))
+        ws.send(JSON.stringify({ type: "hello", protocolVersion: PROTOCOL_VERSION, nonce: relayNonce }))
       })
       ws.on("message", (data) => {
         if (failed) return
@@ -228,8 +246,18 @@ export class EditorLink {
           fail("The editor sent an invalid message.")
           return
         }
-        if (m.type === "welcome") {
+        if (m.type === "challenge") {
+          // Whatever answers on a window's port must prove it knows the window's token before it
+          // gets our proof, or any call: the port may have been taken over since the window left.
+          if (authenticated || !isHandshakeNonce(m.nonce)) return fail("The editor sent an invalid message.")
+          if (!proofMatches(handshakeProof(window.token, "editor", relayNonce, m.nonce), m.proof)) {
+            return fail("Whatever answered on the editor's port couldn't prove it's the editor.")
+          }
+          authenticated = true
+          ws.send(JSON.stringify({ type: "auth", proof: handshakeProof(window.token, "relay", relayNonce, m.nonce) }))
+        } else if (m.type === "welcome") {
           if (welcomed) return
+          if (!authenticated) return fail("The editor didn't prove it's the editor.")
           if (generation !== this.generation) return fail("The connection was closed.")
           welcomed = true
           clearTimeout(timer)
