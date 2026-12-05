@@ -1222,6 +1222,23 @@ describe("cancellation while rehearsing", () => {
     expect(editor.text("a.ts")).toBe("ab")
   })
 
+  it("returns a step cancelled while its batch rehearses at once, also when it would be rejected, taking nothing", async () => {
+    const { editor, controller } = setup({ "a.ts": "abc\n", "b.ts": "" })
+    await controller.start()
+    await controller.read("a.ts")
+    editor.otherEdit("b.ts", 0, 0, "x")
+    const release = holdGetText(editor)
+    const abort = new AbortController()
+    const step = track(controller.step([{ move: { file: "a.ts", line: 1, at: "zz▌z" } }], abort.signal))
+    await advance(10)
+    abort.abort()
+    release()
+    await advance(10)
+    expect(step.error).toMatchObject({ code: "cancelled" })
+    const report = await until(controller.step([]))
+    expect(report.events).toMatchObject([{ kind: "edit", file: "b.ts", by: "other" }])
+  })
+
   it("fails a step whose session went away while its batch rehearsed, at once", async () => {
     const { editor, controller } = setup({ "a.ts": "" })
     await controller.start()
@@ -1618,7 +1635,7 @@ describe("changes by others, while a batch rehearses", () => {
     const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
     expect(report.rejected).toBeUndefined()
     expect(report.submitted).toEqual({ id: 1, status: "playing" })
-    expect(controller.read("a.ts").then((c) => c.lines.map((l) => l.text))).resolves.toEqual(["line1", "line2X", "// footer"])
+    await expect(controller.read("a.ts").then((c) => c.lines.map((l) => l.text))).resolves.toEqual(["line1", "line2X", "// footer"])
     await until(controller.step([]))
     expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
   })

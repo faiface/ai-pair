@@ -195,7 +195,11 @@ export class Controller {
       if (this.session !== s) throw new ToolError("no_session", "The session has ended.")
       // An interruption arriving meanwhile discards it, like any batch planned without knowing about it.
       const current = rehearsal && !s.stale && !s.ended
-      if (current && rehearsal.result.status === "failed") return this.reject(s, actions, rehearsal)
+      if (current && rehearsal.result.status === "failed") {
+        // Cancelled meanwhile: nothing is taken, for the next call to report.
+        if (signal?.aborted) throw cancelled()
+        return this.reject(s, actions, rehearsal)
+      }
       const batch: Batch = { id: this.nextBatchId++, actions, state: "queued", after: rehearsal?.after }
       if (current) {
         s.queue.push(batch)
