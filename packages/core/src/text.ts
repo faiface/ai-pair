@@ -12,6 +12,18 @@ export function position(text: string, offset: number): Position {
   return { line, column: offset - lineStart + 1 }
 }
 
+/** Where `line` starts, and where its newline is, or the text ends; none past the last line. */
+export function lineBounds(text: string, line: number): { start: number; end: number } | undefined {
+  let start = 0
+  for (let l = 1; l < line; l++) {
+    const next = text.indexOf("\n", start)
+    if (next === -1) return undefined
+    start = next + 1
+  }
+  const end = text.indexOf("\n", start)
+  return { start, end: end === -1 ? text.length : end }
+}
+
 export function splitLines(text: string): string[] {
   return text.split(/\r?\n/)
 }

@@ -87,6 +87,22 @@ describe("places", () => {
     // The line is the one the spot is on, after a `before` that ends with a newline.
     expect(resolveSpot(text, { at: "b = 1\n▌", line: 3 })).toEqual({ ok: true, range: { start: 12, end: 12 } })
   })
+
+  it("counts text starting at a line's newline as on that line, also with CRLF and on a last line without one", () => {
+    expect(resolveSpan(text, { line: 1, text: "\nb" })).toEqual({ ok: true, range: { start: 5, end: 7 } })
+    const crlf = "a = 1\r\nb = 1\r\nc = 1"
+    expect(resolveSpan(crlf, { line: 1, text: "\r\nb" })).toEqual({ ok: true, range: { start: 5, end: 8 } })
+    expect(resolveSpan(crlf, { line: 2, text: "\r\nc" })).toEqual({ ok: true, range: { start: 12, end: 15 } })
+    expect(resolveSpot(crlf, { at: "c = 1▌", line: 3 })).toEqual({ ok: true, range: { start: 19, end: 19 } })
+    expect(resolveSpan(crlf, { line: 4, text: "c" })).toMatchObject({ ok: false, kind: "not_found", candidates: [{ line: 3 }] })
+  })
+
+  it("finds text on a line of a long file with many matches quickly", () => {
+    const long = Array.from({ length: 20_000 }, (_, i) => `  foo(bar(${i}), baz(x));`).join("\n") + "\n"
+    const started = performance.now()
+    expect(resolveSpan(long, { line: 19_999, text: "baz" })).toMatchObject({ ok: true })
+    expect(performance.now() - started).toBeLessThan(400)
+  })
 })
 
 describe("line identities", () => {
