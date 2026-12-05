@@ -418,6 +418,8 @@ export class Player {
         `Couldn't save ${which}, so the command didn't run: it would read the old file from disk. Ask the programmer to resolve it in the editor, which offers to compare or overwrite, then run it again.`,
       )
     }
+    // Interrupted while saving: the command doesn't start.
+    if (this.stage.pacing.isInterrupted) return { kind: "interrupted" }
     const id = nextRunId++
     const signal = this.stage.pacing.signal
 

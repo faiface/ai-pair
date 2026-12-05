@@ -1139,6 +1139,32 @@ describe("shared selections", () => {
 })
 
 describe("run", () => {
+  /** Saving takes 500 ms, so an interruption can arrive during the save before a `run`. */
+  function slowSave(editor: ReturnType<typeof setup>["editor"]) {
+    const save = editor.save.bind(editor)
+    editor.save = async (file: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      return save(file)
+    }
+  }
+
+  for (const confirmCommands of [true, false]) {
+    it(`doesn't run a command when interrupted while saving before it${confirmCommands ? ", asking first" : ""}`, async () => {
+      const { editor, controller } = setup({ "a.ts": "" }, { confirmCommands, maxBlockMs: 5000 })
+      slowSave(editor)
+      await controller.start()
+      await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "x▌" }, { run: "npm test" }]))
+      await advance(300)
+      controller.userInterrupt()
+      const listened = track(controller.listen())
+      await advance(1000)
+      expect(listened.done).toBe(true)
+      expect(listened.value!.waiting).toBeUndefined()
+      expect(listened.value!.batches).toMatchObject([{ id: 1, status: "interrupted", unplayed: [{ run: "npm test" }] }])
+      expect(editor.commands).toEqual([])
+    })
+  }
+
   it("runs a command, reporting its output and exit code with the batch", async () => {
     const { editor, panel, controller } = setup({}, { confirmCommands: false })
     editor.commandScript["npm test"] = { ms: 3000, exitCode: 0, output: "4 passed" }

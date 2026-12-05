@@ -418,6 +418,8 @@ export class Controller {
   private confirm(s: Session, id: number, command: string): Promise<boolean> {
     const signal = s.timeline.signal
     return new Promise<boolean>((resolve) => {
+      // Interrupted before it asked: an abort listener added now would never fire.
+      if (signal.aborted) return resolve(false)
       const abort = () => resolve(false)
       s.confirming = {
         id,
