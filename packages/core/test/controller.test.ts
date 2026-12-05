@@ -1433,6 +1433,47 @@ describe("saving", () => {
   })
 })
 
+describe("changes by others, while a batch rehearses", () => {
+  /**
+   * Makes the change after the rehearsal has moved in a.ts, as it brings up the file to type.
+   * (It reads a.ts to bring it up for the `move`, to find the line, then to bring it up again.)
+   */
+  function changeDuringRehearsal(editor: ReturnType<typeof setup>["editor"], change: () => void) {
+    const getText = editor.getText.bind(editor)
+    let reads = 0
+    editor.getText = async (file: string) => {
+      const text = await getText(file)
+      if (file === editor.resolvePath("a.ts") && ++reads === 3) change()
+      return text
+    }
+  }
+
+  it("rehearses it again from the change, so it isn't played against the old text", async () => {
+    const { editor, controller } = setup({ "a.ts": "line1\nline2\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    changeDuringRehearsal(editor, () => editor.otherEdit("a.ts", 0, 0, "// header\n"))
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
+    // Line 2 is no longer the line the agent was shown there.
+    expect(report.rejected?.error.kind).toBe("line_not_seen")
+    await advance(2000)
+    expect(editor.text("a.ts")).toBe("// header\nline1\nline2\n")
+  })
+
+  it("plays it from the change when the change doesn't affect it", async () => {
+    const { editor, controller } = setup({ "a.ts": "line1\nline2\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    changeDuringRehearsal(editor, () => editor.otherEdit("a.ts", 12, 0, "// footer\n"))
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
+    expect(report.rejected).toBeUndefined()
+    expect(report.submitted).toEqual({ id: 1, status: "playing" })
+    expect(controller.read("a.ts").then((c) => c.lines.map((l) => l.text))).resolves.toEqual(["line1", "line2X", "// footer"])
+    await until(controller.step([]))
+    expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
+  })
+})
+
 describe("changes by others, while batches are queued", () => {
   it("knows the lines such a change makes, as read, in the batches rehearsed after it", async () => {
     const { editor, controller } = setup({ "a.ts": "", "b.ts": "one\ntwo\n" })

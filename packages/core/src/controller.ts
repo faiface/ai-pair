@@ -82,6 +82,9 @@ type Session = {
   seenCursor?: string
   /** The identities of the lines of the files in the editor. */
   lines: LineIds
+  /** Counts the changes to files; `changed`: the count at each file's last change. */
+  changes: number
+  changed: Map<string, number>
   /** For each file, the line the agent was last shown at each number, by its identity. */
   seen: Map<string, Map<number, number>>
 }
@@ -160,6 +163,8 @@ export class Controller {
         ended: false,
         navigatorReady: false,
         lines,
+        changes: 0,
+        changed: new Map(),
         seen: new Map(),
       }
       this.session = s
@@ -313,6 +318,7 @@ export class Controller {
 
   /** Edits to a file are reported as one diff, as the programmer's if any of them was. */
   private recordEdit(s: Session, file: string, before: string, after: string, changes: Change[], by: EditEvent["by"]): void {
+    s.changed.set(file, ++s.changes)
     s.lines.of(file, before)
     for (const change of changes) {
       s.player.transform(file, change)
@@ -494,10 +500,21 @@ export class Controller {
     return run
   }
 
-  /** Plays a batch in memory, from where the queued batches leave off, or the editor as it is. */
-  private rehearse(s: Session, actions: Action[]): ReturnType<typeof rehearse> {
-    const from = s.queue.at(-1)?.after ?? { scene: s.scene, texts: new Map(), lines: s.lines, edits: new Set<string>() }
-    return rehearse(this.editor, this.config, from, actions, (file, line, id) => s.seen.get(file)?.get(line) === id)
+  /**
+   * Plays a batch in memory, from where the queued batches leave off, or the editor as it is. A
+   * change to a file it played in, arriving meanwhile, wasn't followed: it plays again, from the
+   * change, a few times at most. Undefined if it never played without one.
+   */
+  private async rehearse(s: Session, actions: Action[]): Promise<Awaited<ReturnType<typeof rehearse>> | undefined> {
+    for (let tries = 0; tries < 3; tries++) {
+      const from = s.queue.at(-1)?.after ?? { scene: s.scene, texts: new Map(), lines: s.lines, edits: new Set<string>() }
+      const since = s.changes
+      const r = await rehearse(this.editor, this.config, from, actions, (file, line, id) => s.seen.get(file)?.get(line) === id)
+      const { cursor, point } = r.after.scene
+      const files = [...r.read, cursor?.file, point?.file]
+      if (s.stale || this.session !== s || !files.some((f) => f !== undefined && (s.changed.get(f) ?? 0) > since)) return r
+    }
+    return undefined
   }
 
   /** Reports a batch that played in memory failed, without queuing it; nothing else changes. */

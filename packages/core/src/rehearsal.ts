@@ -14,8 +14,8 @@ export type Rehearsal = { scene: Scene; texts: Map<string, string>; lines: LineI
 
 /**
  * Plays `actions` in memory, starting from `from`. Commands don't run, and succeed; a `move` goes
- * only to a line the agent `knows`. Returns the batch's result, the lines it shows, and what it
- * leaves behind, for rehearsing the batch after it.
+ * only to a line the agent `knows`. Returns the batch's result, the lines it shows, what it
+ * leaves behind, for rehearsing the batch after it, and the files it read from the editor.
  */
 export async function rehearse(
   editor: EditorPort,
@@ -23,7 +23,7 @@ export async function rehearse(
   from: Rehearsal,
   actions: Action[],
   knows: (file: string, line: number, id: number) => boolean,
-): Promise<{ result: BatchResult; sightings: Sighting[]; after: Rehearsal }> {
+): Promise<{ result: BatchResult; sightings: Sighting[]; after: Rehearsal; read: Set<string> }> {
   const scene: Scene = {
     ...from.scene,
     cursor: from.scene.cursor && { ...from.scene.cursor },
@@ -44,7 +44,7 @@ export async function rehearse(
     knows,
   })
   const { result, sightings } = await player.play(0, actions)
-  return { result, sightings, after: { scene, texts: memory.texts, lines, edits: memory.edits } }
+  return { result, sightings, after: { scene, texts: memory.texts, lines, edits: memory.edits }, read: memory.read }
 }
 
 /**
@@ -62,6 +62,8 @@ const silent: PanelPort = { post: () => {} }
 /** A copy of the editor: files it has edited are its own, the rest are read from the real one. */
 class MemoryEditor implements EditorPort {
   readonly edits = new Set<string>()
+  /** The files it looked at: a change to one while it played means it played the old text. */
+  readonly read = new Set<string>()
 
   constructor(
     private readonly real: EditorPort,
@@ -77,6 +79,7 @@ class MemoryEditor implements EditorPort {
   }
 
   async getText(file: string): Promise<string> {
+    this.read.add(file)
     return this.texts.get(file) ?? (await this.real.getText(file))
   }
 
@@ -94,6 +97,7 @@ class MemoryEditor implements EditorPort {
   }
 
   async show(file: string): Promise<void> {
+    this.read.add(file)
     if (this.texts.has(file)) return
     try {
       await this.real.getText(file)
