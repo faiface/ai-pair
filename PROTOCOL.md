@@ -561,7 +561,9 @@ edits near the agent cursor, may come later.)
 - `interrupt`: the Interrupt button.
 - `turn`: see [Turns](#turns).
 - `edit`: a file changed. Edits are coalesced per file into a single diff per
-  report. `by` says whether the programmer made them, or something else did: a
+  report. A change too large to diff quickly, or whose diff would be very
+  long, gets a one-line hunk header saying so instead, with how many lines
+  the file had before and after: the agent `read`s the file. `by` says whether the programmer made them, or something else did: a
   tool or a command writing to disk (including the agent's own), or a
   formatter when the file is saved. A diff with any edit by the programmer is
   theirs. A change by others to a file the playing or queued batches edit

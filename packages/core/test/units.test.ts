@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { resolveSpan, resolveSpot } from "../src/places"
 import { applyChange } from "../src/lines"
+import { fileDiff } from "../src/diff"
 import { planTyping, readingTime } from "../src/typing"
 import { terminalText } from "../src/text"
 import { samePath, withinFolder, type PathStyle } from "../src/paths"
@@ -167,5 +168,28 @@ describe("typing", () => {
     expect(readingTime("Hi.", reading)).toBe(1000)
     expect(readingTime(Array(10).fill("word").join(" "), reading)).toBe(1800)
     expect(readingTime(Array(100).fill("word").join(" "), reading)).toBe(6000)
+  })
+})
+
+describe("diffs", () => {
+  const numbered = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i)).join("\n") + "\n"
+
+  it("shows a change as hunks", () => {
+    expect(fileDiff("a.ts", "a\nb\nc\n", "a\nB\nc\n")).toBe("@@ -1,3 +1,3 @@\n a\n-b\n+B\n c")
+  })
+
+  it("notes a change too large to show, quickly, to read the file instead", () => {
+    const before = numbered(5000, (i) => `line a ${i} ${Math.sin(i)}`)
+    const after = numbered(5000, (i) => `line b ${i} ${Math.cos(i)}`)
+    const started = performance.now()
+    const diff = fileDiff("a.ts", before, after)
+    expect(performance.now() - started).toBeLessThan(1000)
+    expect(diff).toBe("@@ -1,5000 +1,5000 @@ (too much changed to show: `read` the file)")
+  })
+
+  it("notes a change whose diff would be too long", () => {
+    const before = numbered(600, (i) => `line ${i} ${"x".repeat(60)}`)
+    const after = numbered(600, (i) => (i % 2 ? `changed ${i} ${"y".repeat(60)}` : `line ${i} ${"x".repeat(60)}`))
+    expect(fileDiff("a.ts", before, after)).toMatch(/^@@ -1,600 \+1,600 @@ \(too much changed/)
   })
 })
