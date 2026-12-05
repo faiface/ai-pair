@@ -1640,6 +1640,18 @@ describe("changes by others, while a batch rehearses", () => {
     expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
   })
 
+  it("lets the agent move to a line a rejection showed it, after a change the editor didn't report", async () => {
+    const { editor, controller } = setup({ "a.ts": "one\ntwo\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    // Changed with no event, as on disk while the document is closed.
+    editor.files.set(editor.resolvePath("a.ts"), "zero\none\ntwo\n")
+    const first = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }]))
+    expect(first.rejected?.error.kind).toBe("line_not_seen")
+    const again = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }]))
+    expect(again.rejected).toBeUndefined()
+  })
+
   // Read before the change, the old text is looked up after the editor's lines followed it: the
   // rehearsal makes lines of its own for it, and the editor keeps those it knows.
   it.each([1, 2])("plays it from the change when the change doesn't affect it, whichever read it follows (%i)", async (read) => {

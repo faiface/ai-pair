@@ -233,11 +233,28 @@ export class LineIds {
   private version(file: string, text: string): Version {
     const known = resolve(this.versions.get(file))
     if (known?.text === text) return known
-    // A copy takes the editor's lines, or gives it some for a file it doesn't know. Not for another
-    // text, though: one the copy read before a change the editor has followed since.
-    const base = this.base && (resolve(this.base.versions.get(file))?.text ?? text) === text ? this.base : undefined
-    const v = base?.version(file, text) ?? { text, ids: Array.from({ length: newlines(text) + 1 }, fresh) }
+    const lent = this.lent.get(file)
+    const v = this.base?.lend(file, text) ?? (lent?.text === text ? lent : { text, ids: Array.from({ length: newlines(text) + 1 }, fresh) })
     this.versions.set(file, v)
+    return v
+  }
+
+  /** Lines a copy was given for a text of a file other than the one the editor holds. */
+  private readonly lent = new Map<string, Version>()
+
+  /**
+   * The editor's lines for a copy. For a text other than the one it holds, the editor may be yet
+   * to hear of a change, or have heard of one since the copy read the file: either way, the copy
+   * gets lines of their own, the same for every copy and for the editor if it comes to that text,
+   * without replacing those the editor holds.
+   */
+  private lend(file: string, text: string): Version {
+    const known = resolve(this.versions.get(file))
+    if (!known || known.text === text) return this.version(file, text)
+    const lent = this.lent.get(file)
+    if (lent?.text === text) return lent
+    const v = { text, ids: Array.from({ length: newlines(text) + 1 }, fresh) }
+    this.lent.set(file, v)
     return v
   }
 }
