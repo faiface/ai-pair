@@ -1018,6 +1018,52 @@ describe("cancellation", () => {
   })
 })
 
+describe("cancellation while rehearsing", () => {
+  /** Holds the next `getText` until released, so a call can be cancelled while its batch rehearses. */
+  function holdGetText(editor: ReturnType<typeof setup>["editor"]) {
+    const getText = editor.getText.bind(editor)
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let first = true
+    editor.getText = async (file: string) => {
+      if (first) {
+        first = false
+        await held
+      }
+      return getText(file)
+    }
+    return () => release()
+  }
+
+  it("returns a step cancelled while its batch rehearses at once, and keeps the batch", async () => {
+    const { editor, controller } = setup({ "a.ts": "" })
+    await controller.start()
+    const release = holdGetText(editor)
+    const abort = new AbortController()
+    const step = track(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "ab▌" }], abort.signal))
+    await advance(10)
+    abort.abort()
+    release()
+    await advance(10)
+    expect(step.error).toMatchObject({ code: "cancelled" })
+    const report = await until(controller.step([]))
+    expect(report.batches).toMatchObject([{ id: 1, status: "completed" }])
+    expect(editor.text("a.ts")).toBe("ab")
+  })
+
+  it("fails a step whose session went away while its batch rehearsed, at once", async () => {
+    const { editor, controller } = setup({ "a.ts": "" })
+    await controller.start()
+    const release = holdGetText(editor)
+    const step = track(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }]))
+    await advance(10)
+    controller.disconnect()
+    release()
+    await advance(10)
+    expect(step.error).toMatchObject({ code: "no_session" })
+  })
+})
+
 describe("sessions", () => {
   it("rejects tools outside a session and a second start", async () => {
     const { controller } = setup()

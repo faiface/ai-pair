@@ -179,6 +179,8 @@ export class Controller {
       if (actions.length === 0) return this.block("step", {}, signal)
       // Played in memory first, so what would fail is reported now, not when the batch plays.
       const rehearsal = s.stale || s.ended ? undefined : await this.rehearse(s, actions)
+      // Disconnected meanwhile: there's no session to queue it in.
+      if (this.session !== s) throw new ToolError("no_session", "The session has ended.")
       // An interruption arriving meanwhile discards it, like any batch planned without knowing about it.
       const current = rehearsal && !s.stale && !s.ended
       if (current && rehearsal.result.status === "failed") return this.reject(s, actions, rehearsal)
@@ -527,6 +529,8 @@ export class Controller {
    */
   private block(kind: Call["kind"], opts: { batch?: Batch; summary?: string }, signal?: AbortSignal): Promise<Report> {
     return new Promise((resolve, reject) => {
+      // Cancelled while it rehearsed its batch, which stays queued, like any cancelled call's.
+      if (signal?.aborted) return reject(cancelled())
       const call: Call = {
         kind,
         ...opts,
