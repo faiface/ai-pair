@@ -91,6 +91,21 @@ export async function run(): Promise<void> {
     for (let i = 0; i < 100 && !done(); i++) await sleep(50)
     assert.ok(done(), "timed out")
   }
+  // The save participant below trims trailing whitespace. The setting reaches it some time after
+  // `update` resolves, so set it now, outside a session, and wait until a save does trim. Nothing the
+  // agent types before that part has trailing whitespace.
+  await vscode.workspace.getConfiguration("files").update("trimTrailingWhitespace", true, vscode.ConfigurationTarget.Global)
+  fs.writeFileSync(file("trim-probe.txt"), "")
+  const probe = await vscode.workspace.openTextDocument(file("trim-probe.txt"))
+  for (let i = 0; ; i++) {
+    const edit = new vscode.WorkspaceEdit()
+    edit.replace(probe.uri, new vscode.Range(0, 0, probe.lineCount, 0), "x   ")
+    await vscode.workspace.applyEdit(edit)
+    await probe.save()
+    if (probe.getText() === "x") break
+    assert.ok(i < 100, "trimming on save never took effect")
+    await sleep(50)
+  }
   fs.writeFileSync(file("other.txt"), "before\n")
   const other = await vscode.workspace.openTextDocument(file("other.txt"))
   await c.start("other edits")
@@ -107,7 +122,6 @@ export async function run(): Promise<void> {
 
   // ...and a save participant, trimming what the agent typed when its batch is saved: its change isn't
   // the programmer's, and the batch queued behind it, planned against the untrimmed text, is discarded.
-  await vscode.workspace.getConfiguration("files").update("trimTrailingWhitespace", true, vscode.ConfigurationTarget.Global)
   await c.step([{ type: "\nend   ▌" }])
   const trimmed = await c.step([{ type: "!▌" }])
   const trimDone = await c.step([])

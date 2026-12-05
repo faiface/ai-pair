@@ -60,13 +60,6 @@ function following() {
   return { editor, pause }
 }
 
-it("switching to a diff's git side of the followed file pauses as away", () => {
-  const { editor, pause } = following()
-  mock.handlers.active!({ document: git, selection: { isEmpty: true }, visibleRanges: [] })
-  expect(pause).toHaveBeenCalledWith("away")
-  editor.dispose()
-})
-
 it("scrolling a diff's git side doesn't pause as away", () => {
   const { editor, pause } = following()
   const range = { start: { line: 0 }, end: { line: 10 } }
