@@ -10,11 +10,12 @@ const mock = vi.hoisted(() => ({
   files: new Map<string, string>(),
   answer: undefined as string | undefined,
   asked: [] as string[],
+  documents: [] as { uri: { scheme: string; fsPath: string }; isDirty: boolean; getText: () => string }[],
 }))
 vi.mock("vscode", () => ({
   Uri: { file: (fsPath: string) => ({ scheme: "file", fsPath }) },
   workspace: {
-    textDocuments: [],
+    get textDocuments() { return mock.documents },
     fs: {
       readFile: async (uri: { fsPath: string }) => {
         const text = mock.files.get(uri.fsPath)
@@ -127,4 +128,44 @@ it("asks before replacing demo files the programmer has changed", async () => {
   expect(mock.files.get(server)).toBe(INITIAL_SERVER)
   expect(mock.files.has(todos)).toBe(false)
   expect(controller.start).toHaveBeenCalledTimes(3)
+})
+
+it("asks before replacing a demo file with unsaved changes, even when the disk copy is the demo's", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {})
+  const root = "/work"
+  const server = nodePath.join(root, SERVER)
+  const controller = { isActive: false, start: vi.fn(async () => { throw new Error("stopped") }) }
+  mock.files.clear()
+  mock.files.set(server, INITIAL_SERVER)
+  mock.asked = []
+  mock.answer = undefined
+  mock.documents = [{ uri: { scheme: "file", fsPath: server }, isDirty: true, getText: () => "my unsaved server" }]
+  await playDemo(controller as unknown as Controller, root)
+  mock.documents = []
+  expect(mock.asked).toHaveLength(1)
+  expect(controller.start).not.toHaveBeenCalled()
+})
+
+it("ends the demo even when `end` first says it's still waiting", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {})
+  mock.files.clear()
+  mock.asked = []
+  let active = true
+  const waiting = { batches: [], events: [], turn: "agent", waiting: true }
+  const end = vi.fn(async () => {
+    if (end.mock.calls.length < 3) return waiting
+    active = false
+    return { batches: [], events: [{ kind: "end" }], turn: "agent" }
+  })
+  const controller = {
+    get isActive() { return active },
+    start: vi.fn(async () => { active = true }),
+    step: vi.fn(async () => ({ batches: [], events: [], turn: "agent" })),
+    read: vi.fn(async () => ({})),
+    end,
+  }
+  active = false
+  await playDemo(controller as unknown as Controller, "/work")
+  expect(end).toHaveBeenCalledTimes(3)
+  expect(active).toBe(false)
 })

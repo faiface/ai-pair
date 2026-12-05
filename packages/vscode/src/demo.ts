@@ -183,9 +183,14 @@ export async function playDemo(controller: Controller, root: string): Promise<vo
   const server = vscode.Uri.file(path.join(root, SERVER))
   const todos = vscode.Uri.file(path.join(root, TODOS))
   // The demo starts over in its own files; anything else in them is the programmer's to keep.
-  const serverText = await readText(server)
-  const todosText = await readText(todos)
+  // What the programmer sees: an open document's text, saved or not. Unsaved changes are theirs.
+  const open = (uri: vscode.Uri) =>
+    vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath === uri.fsPath)
+  const serverText = open(server)?.getText() ?? (await readText(server))
+  const todosText = open(todos)?.getText() ?? (await readText(todos))
   const theirs =
+    open(server)?.isDirty ||
+    open(todos)?.isDirty ||
     (serverText !== undefined && serverText !== INITIAL_SERVER && serverText !== left.get(server.fsPath)) ||
     (todosText !== undefined && todosText !== "" && todosText !== left.get(todos.fsPath))
   if (theirs) {
@@ -209,7 +214,7 @@ export async function playDemo(controller: Controller, root: string): Promise<vo
   } finally {
     // As the programmer will find them: saved or not, the editor's text is what they see.
     for (const uri of [server, todos]) {
-      const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath === uri.fsPath)
+      const doc = open(uri)
       const text = doc ? doc.getText() : await readText(uri)
       if (text !== undefined) left.set(uri.fsPath, text)
     }
@@ -229,7 +234,7 @@ async function play(controller: Controller): Promise<void> {
     const report = await controller.step([])
     if (report.events.some((e) => e.kind === "end")) return
     if (derailed(report)) return await stopEarly(controller)
-    await controller.end(SUMMARY)
+    await end(controller, SUMMARY)
   } catch (e) {
     // The session was ended or replaced.
     console.error("AI Pair demo stopped:", e)
@@ -238,5 +243,10 @@ async function play(controller: Controller): Promise<void> {
 
 async function stopEarly(controller: Controller): Promise<void> {
   await controller.step([{ say: "I'm a scripted demo, so I can't adapt to that. Let's stop here." }])
-  await controller.end()
+  await end(controller)
+}
+
+/** `end` waits for what's still queued, and says `waiting` if that takes too long (say, while paused): it's called again. */
+async function end(controller: Controller, summary?: string): Promise<void> {
+  while ((await controller.end(summary)).waiting && controller.isActive) {}
 }

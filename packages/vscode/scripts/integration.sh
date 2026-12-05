@@ -10,7 +10,14 @@ if [ -z "$CODE" ]; then
     Darwin) CODE="/Applications/Visual Studio Code.app/Contents/MacOS/Code" ;;
     *)
       if [ -x /usr/share/code/code ]; then CODE=/usr/share/code/code
-      else CODE="$(command -v code || true)"
+      else
+        # The `code` on PATH is a wrapper script in <install>/bin, which returns before the tests
+        # run; the binary is <install>/code.
+        WRAPPER="$(command -v code || true)"
+        if [ -n "$WRAPPER" ]; then
+          BINARY="$(dirname "$(dirname "$(readlink -f "$WRAPPER")")")/code"
+          if [ -x "$BINARY" ] && [ -f "$BINARY" ]; then CODE="$BINARY"; fi
+        fi
       fi
       ;;
   esac

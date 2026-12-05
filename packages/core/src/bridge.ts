@@ -3,6 +3,7 @@
 
 import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
+import * as net from "node:net"
 import * as path from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
 import {
@@ -49,6 +50,8 @@ export class Bridge {
   private port = 0
   private lastFocused = Date.now()
   private unauthenticated = 0
+  /** The largest message an authenticated relay may send. */
+  private maxPayload: number
   /**
    * The relay connection whose agent started a session, and which session: the current one, or the
    * last one, ended, whose final report it may still collect. A later session, started some other
@@ -59,7 +62,9 @@ export class Bridge {
   constructor(
     private readonly controller: Controller,
     private readonly options: BridgeOptions,
-  ) {}
+  ) {
+    this.maxPayload = options.maxPayload ?? DEFAULT_MAX_PAYLOAD
+  }
 
   get file(): string {
     return path.join(this.options.dir, `${process.pid}.json`)
@@ -69,7 +74,9 @@ export class Bridge {
     const server = new WebSocketServer({
       host: "127.0.0.1",
       port: 0,
-      maxPayload: this.options.maxPayload ?? DEFAULT_MAX_PAYLOAD,
+      // Until a relay authenticates, ws refuses anything larger than a handshake message as it
+      // arrives, without buffering it; `welcome` raises the limit.
+      maxPayload: MAX_HANDSHAKE_BYTES,
       verifyClient: (info, done) => {
         // Relays send no Origin; browsers always do, so no web page gets to try the token.
         if (info.req.headers.origin !== undefined) return done(false, 403, "Forbidden")
@@ -85,17 +92,17 @@ export class Bridge {
     const address = server.address()
     this.port = typeof address === "object" && address ? address.port : 0
     server.on("connection", (ws) => this.accept(ws))
-    this.prune()
     this.writeDiscovery()
+    await this.prune()
   }
 
   /**
-   * Changes the largest message a relay may send. ws reads it at each upgrade, so it applies to
-   * connections made from now on, without restarting the server or dropping a session; a relay
-   * already connected keeps the limit it connected with.
+   * Changes the largest message a relay may send. It applies to relays that authenticate from now
+   * on, without restarting the server or dropping a session; a relay already connected keeps the
+   * limit it authenticated with.
    */
   setMaxPayload(bytes: number): void {
-    if (this.server) this.server.options.maxPayload = bytes
+    this.maxPayload = bytes
   }
 
   /** Call when the window gains focus, so relays prefer it among windows with the same folder. */
@@ -135,8 +142,12 @@ export class Bridge {
     }
   }
 
-  /** Removes the files of windows that are gone without removing theirs, as after a crash. */
-  private prune(): void {
+  /**
+   * Removes the files of windows that are gone without removing theirs, as after a crash. A window
+   * in another pid namespace (say, a sandboxed editor) looks gone by its pid, so a file is only
+   * removed when nothing listens on its port either.
+   */
+  private async prune(): Promise<void> {
     const dir = this.options.dir
     let files: string[] = []
     try {
@@ -144,16 +155,20 @@ export class Bridge {
     } catch {
       return
     }
-    for (const f of files) {
-      const pid = Number(/^(\d+)\.json$/.exec(f)?.[1] ?? /^\.(\d+)-[0-9a-f]+\.tmp$/.exec(f)?.[1] ?? NaN)
-      if (!Number.isSafeInteger(pid) || pid === process.pid || processAlive(pid)) continue
+    await Promise.all(files.map(async (f) => {
+      const json = /^(\d+)\.json$/.exec(f)
+      const pid = Number(json?.[1] ?? /^\.(\d+)-[0-9a-f]+\.tmp$/.exec(f)?.[1] ?? NaN)
+      if (!Number.isSafeInteger(pid) || pid === process.pid || processAlive(pid)) return
+      const file = path.join(dir, f)
+      if (json && (await listening(discoveredPort(file)))) return
       try {
-        fs.unlinkSync(path.join(dir, f))
+        fs.unlinkSync(file)
       } catch {
         // Another window pruned it first.
       }
-    }
+    }))
   }
+
 
   dispose(): void {
     try {
@@ -233,6 +248,7 @@ export class Bridge {
         } else {
           authenticated = true
           this.unauthenticated--
+          raiseMaxPayload(ws, this.maxPayload)
           clearTimeout(helloTimer)
           send({ type: "welcome" })
         }
@@ -308,6 +324,11 @@ export class Bridge {
         throw new ToolError("session_active", "Another agent is already pairing in this editor window.")
       }
       const report = await c.start(optionalString(args.task), this.workingDirectory(args.cwd))
+      // The relay left while the session started: no one would ever end it.
+      if (ws.readyState !== ws.OPEN) {
+        c.disconnect()
+        throw new ToolError("no_session", "The connection closed while the session started.")
+      }
       this.owner = { ws, session: c.sessionId }
       return report
     }
@@ -329,6 +350,39 @@ export class Bridge {
         throw new ToolError("invalid_arguments", `Unknown tool: ${String(tool)}`)
     }
   }
+}
+
+function discoveredPort(file: string): number | undefined {
+  try {
+    const port: unknown = JSON.parse(fs.readFileSync(file, "utf8")).port
+    return typeof port === "number" ? port : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether something accepts connections on the local port. */
+function listening(port: number | undefined): Promise<boolean> {
+  if (port === undefined || !Number.isInteger(port) || port <= 0 || port > 65535) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port })
+    const done = (alive: boolean) => {
+      socket.destroy()
+      resolve(alive)
+    }
+    socket.setTimeout(1000, () => done(true))
+    socket.once("connect", () => done(true))
+    socket.once("error", () => done(false))
+  })
+}
+
+/**
+ * ws takes its limit once, for the whole connection; its receiver checks this field on each frame.
+ * Not public API, so a ws without it keeps the handshake limit, and the tests catch that.
+ */
+function raiseMaxPayload(ws: WebSocket, bytes: number): void {
+  const receiver = (ws as unknown as { _receiver?: { _maxPayload?: number } })._receiver
+  if (receiver && typeof receiver._maxPayload === "number") receiver._maxPayload = bytes
 }
 
 function size(data: WebSocket.RawData): number {

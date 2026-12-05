@@ -1,4 +1,5 @@
 import * as fs from "node:fs"
+import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
@@ -139,31 +140,35 @@ it("answers an unknown tool with an error and keeps the session", async () => {
   expect(ws.readyState).toBe(WebSocket.OPEN)
 })
 
+/** A call bigger than `bytes`, once serialized. */
+const big = (bytes: number) => JSON.stringify({ type: "call", id: 9, tool: "read", args: { file: "x".repeat(bytes) } })
+
 it("closes a connection whose message exceeds the configured size", async () => {
-  const small = new Bridge(new Controller(new FakeEditor(), new FakePanel(), testConfig), {
-    dir: fs.mkdtempSync(path.join(os.tmpdir(), "ai-pair-bridge-small-")),
-    workspaceFolders: () => ["/project"],
-    maxPayload: 1024,
-  })
-  await small.start()
-  try {
-    const { port: smallPort } = JSON.parse(fs.readFileSync(small.file, "utf8"))
-    const ws = new WebSocket(`ws://127.0.0.1:${smallPort}`)
-    sockets.push(ws)
-    await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject) })
-    const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)))
-    ws.send(JSON.stringify({ type: "hello", token: "x".repeat(2048), protocolVersion: PROTOCOL_VERSION }))
-    await expect(closed).resolves.toBe(1009)
-  } finally {
-    small.dispose()
-  }
+  bridge.setMaxPayload(8192)
+  const ws = await connect()
+  await authenticate(ws)
+  // Over the handshake's limit, yet within the configured one: answered.
+  await expect(call(ws, 1, "listen")).resolves.toMatchObject({ code: "no_session" })
+  const reply = message(ws)
+  ws.send(big(6000))
+  await expect(reply).resolves.toMatchObject({ id: 9, code: "no_session" })
+  const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)))
+  ws.send(big(10_000))
+  await expect(closed).resolves.toBe(1009)
 })
 
-it("applies a changed size limit to new connections", async () => {
-  bridge.setMaxPayload(1024)
-  const ws = await connect()
-  const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)))
-  ws.send(JSON.stringify({ type: "hello", token: "x".repeat(2048), protocolVersion: PROTOCOL_VERSION }))
+it("applies a changed size limit to relays that authenticate later, not to those already in", async () => {
+  bridge.setMaxPayload(8192)
+  const before = await connect()
+  await authenticate(before)
+  bridge.setMaxPayload(1_000_000)
+  const after = await connect()
+  await authenticate(after)
+  const reply = message(after)
+  after.send(big(100_000))
+  await expect(reply).resolves.toMatchObject({ id: 9, code: "no_session" })
+  const closed = new Promise<number>((resolve) => before.once("close", (code) => resolve(code)))
+  before.send(big(100_000))
   await expect(closed).resolves.toBe(1009)
 })
 
@@ -213,7 +218,8 @@ it("terminates a connection that sends a large frame before authenticating, with
   ws.on("message", (data) => replies.push(String(data)))
   const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)))
   ws.send(JSON.stringify({ type: "hello", token: "x".repeat(8000), protocolVersion: PROTOCOL_VERSION }))
-  expect(await closed).toBe(1006)
+  // Refused by ws as it arrives (1009, too big), before any of it is buffered or parsed.
+  expect(await closed).toBe(1009)
   expect(replies).toEqual([])
 })
 
@@ -291,6 +297,25 @@ it("takes back a report's rejection and cursor only when they're well formed", a
   expect(restore.mock.calls[0]![0]).toMatchObject({ rejected, cursor: code })
 })
 
+it("ends a session whose relay left while it started", async () => {
+  const start = controller.start.bind(controller)
+  let started!: () => void
+  const closedFirst = new Promise<void>((resolve) => { started = resolve })
+  vi.spyOn(controller, "start").mockImplementation(async (...args) => {
+    await closedFirst
+    return start(...args)
+  })
+  const ws = await connect()
+  await authenticate(ws)
+  ws.send(JSON.stringify({ type: "call", id: 1, tool: "start", args: {} }))
+  await tick()
+  ws.terminate()
+  await tick()
+  started()
+  await tick()
+  expect(controller.isActive).toBe(false)
+})
+
 it("ignores a working directory outside the workspace", async () => {
   const ws = await connect()
   await authenticate(ws)
@@ -307,9 +332,15 @@ it("writes its discovery file privately, and prunes those of windows that are go
   fs.writeFileSync(path.join(dir, "999999999.json"), JSON.stringify({ pid: 999_999_999 }))
   // Alive, or at least not provably gone: pid 1 can't be signalled by us, which counts as alive.
   fs.writeFileSync(path.join(dir, "1.json"), JSON.stringify({ pid: 1 }))
+  // Its pid looks gone, but something answers on its port: a window in another pid namespace.
+  const other = net.createServer().listen(0, "127.0.0.1")
+  await new Promise((resolve) => other.once("listening", resolve))
+  const otherPort = (other.address() as net.AddressInfo).port
+  fs.writeFileSync(path.join(dir, "999999998.json"), JSON.stringify({ pid: 999_999_998, port: otherPort }))
   bridge = new Bridge(controller, { dir, workspaceFolders: () => ["/project"] })
   await bridge.start()
-  expect(fs.readdirSync(dir).sort()).toEqual(["1.json", `${process.pid}.json`].sort())
+  other.close()
+  expect(fs.readdirSync(dir).sort()).toEqual(["1.json", "999999998.json", `${process.pid}.json`].sort())
   if (process.platform !== "win32") {
     expect(fs.statSync(dir).mode & 0o777).toBe(0o700)
     expect(fs.statSync(bridge.file).mode & 0o777).toBe(0o600)

@@ -25,7 +25,26 @@
   when it changes. Agent configuration files are written atomically, keeping
   symlinks and permissions, and Claude Code keeps its old entry if setting up
   fails.
-- The demo asks before replacing changes in its files.
+- The demo asks before replacing changes in its files, saved or not, and ends
+  its session even when it was paused for long.
+- `end` no longer cuts off a batch that's still playing when it waits too
+  long: it says it's waiting, and the agent calls it again.
+- Interrupting while a file is saved before a command keeps the command from
+  running, and no longer leaves playback stuck on the run prompt.
+- A `delete` deletes what's selected when it plays, not what was selected
+  before your edit moved it.
+- A change by another tool while the agent's batch is being checked makes it
+  check the batch again, so it never types on a line that moved.
+- Ending the session yourself reports the batch you cut off. A rejected batch
+  whose report raced with a cancellation is reported again. A cancelled call
+  that was still being checked is released at once.
+- After taking your turn, the agent waits for you to pause again before it
+  hears about your next edit.
+- Typing `\r\n` into a CRLF file no longer doubles the carriage return.
+- Large changes are summarized instead of diffed, so a formatter or checkout
+  can't freeze the editor; finding text in a long file is no longer quadratic.
+- Long lines are cut in reports and errors, and `read` returns at most about
+  2,000 lines at a time, saying where to read on.
 
 ## 0.1.0
 

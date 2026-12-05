@@ -72,7 +72,9 @@ The file is removed on deactivation. It's written to a temporary name that
 doesn't end in `.json`, then renamed into place, so a relay never reads half a
 file; the folder is made `0700`, even if it existed. As a window starts, it
 removes the files of windows whose process is gone (a crash leaves them
-behind), using the same liveness check as the relay.
+behind), using the same liveness check as the relay, and only when nothing
+listens on the file's port either: a window in another pid namespace, like a
+sandboxed editor, looks gone by its pid.
 
 **The relay finds its window lazily**, when a session starts, not at launch. The
 editor may be opened after the harness. To find the window it:
@@ -127,10 +129,9 @@ anything else, or a wrong proof, gets `rejected` and the connection closes.
 Once rejected, nothing more the relay sends is read, even what was already on
 its way; the connection is closed gracefully, so the reason arrives, and cut
 off if it's still open a second later. Before authentication, a frame over
-4 KB is cut off without being parsed (ws has buffered it by then: the limit
-saves the parse, not the memory). Messages are bounded by
-`aiPair.maxMessageMB` (16 MB by default), checked before they're read; a
-larger one closes the connection with code 1009, and the relay tells the agent
+4 KB is refused as it arrives, before it's buffered or parsed; `welcome`
+raises the connection's limit to `aiPair.maxMessageMB` (16 MB by default). A
+larger message after that closes the connection with code 1009, and the relay tells the agent
 the session ended because of that setting.
 
 **Only relays connect.** An upgrade carrying an `Origin` header is refused
