@@ -167,7 +167,10 @@ The session starts in the agent's turn, with no agent cursor until the first
 ### `end(summary?: string) -> Report`
 
 Ends the session. Anything still queued plays out first. `summary` is shown as
-the closing message in the narration panel. Returns the final report.
+the closing message in the narration panel. Returns the final report. If
+`MAX_BLOCK` elapses while batches are still playing, it returns with
+`waiting` and the session stays active: the agent calls `end` again, with
+its summary.
 
 ### `step(actions: Action[]) -> Report`
 

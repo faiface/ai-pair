@@ -1409,6 +1409,23 @@ describe("involves", () => {
   })
 })
 
+describe("ending", () => {
+  it("keeps the session and its batches when `end` times out, and ends it when called again", async () => {
+    const { editor, controller } = setup({ "a.ts": "" }, { maxBlockMs: 1000 })
+    await controller.start()
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "abcdefghijklmnopqrst▌" }]))
+    const first = await until(controller.end("done"))
+    expect(first.waiting).toBe(true)
+    expect(controller.isActive).toBe(true)
+    await advance(3000)
+    const last = await until(controller.end("done"))
+    expect(last.waiting).toBeUndefined()
+    expect(last.batches).toMatchObject([{ id: 1, status: "completed" }])
+    expect(controller.isActive).toBe(false)
+    expect(editor.text("a.ts")).toBe("abcdefghijklmnopqrst")
+  })
+})
+
 describe("session identity", () => {
   it("changes with each start, before anything happens in the session, and stays after it ends", async () => {
     const { controller } = setup()

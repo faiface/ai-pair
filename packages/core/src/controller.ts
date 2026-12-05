@@ -579,7 +579,8 @@ export class Controller {
       call.reject(new ToolError("no_session", "The session has ended."))
       return
     }
-    const closing = s.ended || call.kind === "end"
+    // An `end` that times out with batches still playing leaves the session open, to be called again.
+    const closing = s.ended || (call.kind === "end" && this.ready(call, s))
     const report = this.snapshot(s, call.batch, timedOut && !closing)
     if (closing) {
       this.close(s)

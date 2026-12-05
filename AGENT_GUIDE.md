@@ -343,7 +343,8 @@ type_fast ";▌"
   you need, even if you read them earlier in the conversation, because the
   programmer may have changed them since.
 - **When the task is done,** say so in a short summary and call `listen`. The
-  programmer may have more for you. If they say they're done, call `end`.
+  programmer may have more for you. If they say they're done, call `end`; if
+  it says your batches are still playing, call it again.
 - **When you receive an `end` event,** the session is over. Stop using the
   pair tools, give a brief summary in the conversation, and end your turn. The
   programmer is back to working with you as usual.

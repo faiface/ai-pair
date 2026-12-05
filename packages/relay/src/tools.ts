@@ -165,7 +165,7 @@ An empty batch waits for your queued batches without waiting for the programmer.
   },
   end: {
     description:
-      "End the session, when the programmer says they're done. Anything still queued plays out first. Afterwards the pair tools are unavailable until the next `start`; continue the conversation normally.",
+      "End the session, when the programmer says they're done. Anything still queued plays out first; if it's still playing when the call returns, the session hasn't ended: call `end` again. Afterwards the pair tools are unavailable until the next `start`; continue the conversation normally.",
     inputSchema: {
       summary: z.string().optional().describe("One or two sentences, shown to the programmer as the closing message."),
     },
