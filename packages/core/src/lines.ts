@@ -112,7 +112,10 @@ export class LineIds {
   private version(file: string, text: string): Version {
     const known = this.versions.get(file)
     if (known?.text === text) return known
-    const v = this.base?.version(file, text) ?? { text, ids: Array.from({ length: newlines(text) + 1 }, fresh) }
+    // A copy takes the editor's lines, or gives it some for a file it doesn't know. Not for another
+    // text, though: one the copy read before a change the editor has followed since.
+    const base = this.base && (this.base.versions.get(file)?.text ?? text) === text ? this.base : undefined
+    const v = base?.version(file, text) ?? { text, ids: Array.from({ length: newlines(text) + 1 }, fresh) }
     this.versions.set(file, v)
     return v
   }
