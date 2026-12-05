@@ -1605,12 +1605,12 @@ describe("changes by others, while a batch rehearses", () => {
    * Makes the change after the rehearsal has moved in a.ts, as it brings up the file to type.
    * (It reads a.ts to bring it up for the `move`, to find the line, then to bring it up again.)
    */
-  function changeDuringRehearsal(editor: ReturnType<typeof setup>["editor"], change: () => void) {
+  function changeDuringRehearsal(editor: ReturnType<typeof setup>["editor"], change: () => void, read = 3) {
     const getText = editor.getText.bind(editor)
     let reads = 0
     editor.getText = async (file: string) => {
       const text = await getText(file)
-      if (file === editor.resolvePath("a.ts") && ++reads === 3) change()
+      if (file === editor.resolvePath("a.ts") && ++reads === read) change()
       return text
     }
   }
@@ -1636,6 +1636,31 @@ describe("changes by others, while a batch rehearses", () => {
     expect(report.rejected).toBeUndefined()
     expect(report.submitted).toEqual({ id: 1, status: "playing" })
     await expect(controller.read("a.ts").then((c) => c.lines.map((l) => l.text))).resolves.toEqual(["line1", "line2X", "// footer"])
+    await until(controller.step([]))
+    expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
+  })
+
+  it("lets the agent move to a line a rejection showed it, after a change the editor didn't report", async () => {
+    const { editor, controller } = setup({ "a.ts": "one\ntwo\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    // Changed with no event, as on disk while the document is closed.
+    editor.files.set(editor.resolvePath("a.ts"), "zero\none\ntwo\n")
+    const first = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }]))
+    expect(first.rejected?.error.kind).toBe("line_not_seen")
+    const again = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }]))
+    expect(again.rejected).toBeUndefined()
+  })
+
+  // Read before the change, the old text is looked up after the editor's lines followed it: the
+  // rehearsal makes lines of its own for it, and the editor keeps those it knows.
+  it.each([1, 2])("plays it from the change when the change doesn't affect it, whichever read it follows (%i)", async (read) => {
+    const { editor, controller } = setup({ "a.ts": "line1\nline2\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    changeDuringRehearsal(editor, () => editor.otherEdit("a.ts", 12, 0, "// footer\n"), read)
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 2, to: "line_end" } }, { type: "X▌" }]))
+    expect(report.rejected).toBeUndefined()
     await until(controller.step([]))
     expect(editor.text("a.ts")).toBe("line1\nline2X\n// footer\n")
   })

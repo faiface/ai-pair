@@ -7,6 +7,7 @@ const mock = vi.hoisted(() => ({
   visible: [] as unknown[],
   active: undefined as unknown,
   changed: undefined as ((event: unknown) => void) | undefined,
+  activated: undefined as ((editor: unknown) => void) | undefined,
 }))
 vi.mock("vscode", () => {
   const subscribe = () => ({ dispose() {} })
@@ -28,7 +29,7 @@ vi.mock("vscode", () => {
       onDidCloseTerminal: subscribe,
       onDidStartTerminalShellExecution: subscribe,
       onDidEndTerminalShellExecution: subscribe,
-      onDidChangeActiveTextEditor: subscribe,
+      onDidChangeActiveTextEditor: (callback: (editor: unknown) => void) => { mock.activated = callback; return subscribe() },
       onDidChangeTextEditorVisibleRanges: subscribe,
       onDidChangeVisibleTextEditors: subscribe,
       onDidChangeTextEditorSelection: subscribe,
@@ -43,6 +44,7 @@ beforeEach(() => {
   mock.visible = []
   mock.active = undefined
   mock.changed = undefined
+  mock.activated = undefined
 })
 
 function edited(file: string, involves: (file: string) => boolean) {
@@ -113,6 +115,25 @@ it("works with the file, not a diff's other side with the same path", async () =
   editor.renderCursor({ file, offset: 0, selection: null } as never, "typing", "cursor")
   expect(gitView.marks.some((ranges) => ranges.length > 0)).toBe(false)
   expect(realView.marks.some((ranges) => ranges.length > 0)).toBe(true)
+  editor.dispose()
+})
+
+it("pauses as away when the programmer switches to a diff's other side of the file the view follows", () => {
+  const file = "/work/A/x.ts"
+  const position = (offset: number) => ({ offset })
+  const real = { uri: { scheme: "file", fsPath: file }, getText: () => "new", positionAt: position }
+  const git = { uri: { scheme: "git", fsPath: file }, getText: () => "old", positionAt: position }
+  const view = (document: unknown) => ({ document, setDecorations() {}, selection: { isEmpty: true }, visibleRanges: [] })
+  mock.documents = [git, real]
+  const editor = new VsCodeEditor("/work/A", "Agent")
+  const pause = vi.fn()
+  editor.controller = { pause, isActive: true } as unknown as Controller
+  editor.renderCursor({ file, offset: 0, selection: null } as never, "typing", "cursor")
+  // The file itself: the view still follows it.
+  mock.activated!(view(real))
+  expect(pause).not.toHaveBeenCalled()
+  mock.activated!(view(git))
+  expect(pause).toHaveBeenCalledWith("away")
   editor.dispose()
 })
 

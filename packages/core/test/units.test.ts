@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { resolveSpan, resolveSpot } from "../src/places"
-import { applyChange } from "../src/lines"
+import { applyChange, LineIds } from "../src/lines"
 import { fileDiff } from "../src/diff"
 import { planTyping, readingTime } from "../src/typing"
 import { terminalText } from "../src/text"
@@ -140,6 +140,20 @@ describe("line identities", () => {
     expect(follow("ab\ncd", 1, 3, "")).toEqual([1])
     // From a line's start into the next: what's left is the next one's.
     expect(follow("ab\ncd\ne", 0, 4, "")).toEqual([2, 3])
+  })
+
+  it("doesn't let a copy looking up an older text replace the editor's lines", () => {
+    const editor = LineIds.editor()
+    const before = "a\nb\n"
+    const known = editor.of("f", before)
+    const copy = editor.fork()
+    editor.apply("f", { offset: 4, deleteLength: 0, text: "c\n" })
+    const after = editor.of("f", "a\nb\nc\n")
+    // The copy read the file before the change, and looks its text up only now.
+    const old = copy.of("f", before)
+    expect(old).toHaveLength(3)
+    expect(editor.of("f", "a\nb\nc\n")).toEqual(after)
+    expect(after.slice(0, 2)).toEqual(known.slice(0, 2))
   })
 })
 
