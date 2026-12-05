@@ -300,9 +300,9 @@ export class Controller {
     const s = this.activeSession()
     if (!s) return
     const planned = s.queue.some((b) => b.after?.edits.has(file))
-    // Before recordEdit moves the editor's line identities, which the rehearsals' start from.
-    if (!planned) for (const b of s.queue) if (b.after) followChange(b.after, file, before, after, changes)
     this.recordEdit(s, file, before, after, changes, "other")
+    // After recordEdit moves the editor's line identities, which the rehearsals take.
+    if (!planned) for (const b of s.queue) if (b.after) followChange(b.after, file, after, changes)
     if (planned) {
       const e = s.events.find((e): e is EditEvent => e.kind === "edit" && e.file === file && e.diff === undefined)
       if (e) e.interrupted = true

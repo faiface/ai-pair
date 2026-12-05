@@ -86,6 +86,14 @@ export class LineIds {
     if (v) this.versions.set(file, applyChange(v, change))
   }
 
+  /**
+   * A copy forgets what it holds of a file it doesn't edit, after a change to it there: it takes
+   * the editor's identities again, the same ones, instead of making its own for the change.
+   */
+  forget(file: string): void {
+    if (this.base) this.versions.delete(file)
+  }
+
   /** A copy to play batches in memory: its changes don't affect this one. */
   fork(): LineIds {
     return this.base ? new LineIds(this.base, new Map(this.versions)) : new LineIds(this, new Map())

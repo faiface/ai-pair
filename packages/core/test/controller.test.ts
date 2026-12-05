@@ -1434,6 +1434,20 @@ describe("saving", () => {
 })
 
 describe("changes by others, while batches are queued", () => {
+  it("knows the lines such a change makes, as read, in the batches rehearsed after it", async () => {
+    const { editor, controller } = setup({ "a.ts": "", "b.ts": "one\ntwo\n" })
+    await controller.start()
+    await controller.read("b.ts")
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }, { type: "abcdefghij▌" }]))
+    await advance(200)
+    editor.otherEdit("b.ts", 4, 0, "inserted\n")
+    const content = await controller.read("b.ts")
+    expect(content.lines[1]).toEqual({ number: 2, text: "inserted" })
+    const report = await until(controller.step([{ move: { file: "b.ts", line: 2, at: "ins▌erted" } }]))
+    expect(report.rejected).toBeUndefined()
+    expect(report.batches).toMatchObject([{ id: 1, status: "completed" }])
+  })
+
   it("rehearses the queued batches from a change that didn't interrupt them", async () => {
     const { editor, controller } = setup({ "a.ts": "hello\nworld\n" })
     await controller.start()
