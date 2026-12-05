@@ -72,6 +72,8 @@ type Session = {
   latest: Map<string, string>
   timeline: Timeline
   running: boolean
+  /** A rejection put back by `restore`, to be reported again. */
+  rejected?: Report["rejected"]
   /** A `run` waiting for the programmer's go-ahead. */
   confirming?: { id: number; command: string; decide: (run: boolean) => void }
   /** Ended by the programmer; the final report hasn't been delivered yet. */
@@ -254,7 +256,11 @@ export class Controller {
     if (!s) return
     s.finished.unshift(...report.batches)
     s.events.unshift(...report.events)
-    if (report.events.some(interrupting) || report.batches.some((b) => b.status !== "completed")) s.stale = true
+    // Like a failed batch: what the agent planned next didn't know of it.
+    if (report.rejected) s.rejected = report.rejected
+    if (report.events.some(interrupting) || report.batches.some((b) => b.status !== "completed") || report.rejected) s.stale = true
+    // The cursor it showed is shown again.
+    if (report.cursor) s.seenCursor = undefined
     this.update()
   }
 
@@ -580,7 +586,7 @@ export class Controller {
       case "end":
         return s.queue.length === 0
       case "listen":
-        if (s.finished.some((r) => r.status !== "completed")) return true
+        if (s.rejected || s.finished.some((r) => r.status !== "completed")) return true
         if (s.queue.length > 0) return false
         if (s.scene.turn === "agent") return s.events.some(interrupting)
         // The programmer's edits during their turn wait until they pause typing.
@@ -677,6 +683,8 @@ export class Controller {
     clearTimeout(s.navigatorTimer)
 
     const report: Report = { batches, events, turn: s.scene.turn }
+    if (s.rejected) report.rejected = s.rejected
+    s.rejected = undefined
     const b = submitted
     if (b && b.state !== "done") report.submitted = { id: b.id, status: b.state }
     if (waiting) report.waiting = true

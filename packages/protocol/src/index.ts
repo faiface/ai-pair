@@ -205,6 +205,7 @@ export type Report = {
   /**
    * The batch this `step` was given, if it wasn't queued: played in memory, from where the queued
    * batches leave off, its action `index` (from 1) would fail. `code` is how the code would read then.
+   * In another call's report only when the step's report was lost to a cancellation.
    */
   rejected?: { index: number; action: Action; error: BatchError; code?: Code }
   events: Event[]

@@ -484,7 +484,8 @@ Internally, the editor produces a structured report, which the relay renders:
 type Report = {
   batches: BatchResult[]      // finished since the last report, in order
   submitted?: { id: number, status: "queued" | "playing" }  // step only, while unfinished
-  rejected?: {                // step only: the batch wasn't queued, because it would fail
+  rejected?: {                // a step's batch wasn't queued, because it would fail; on another
+                              // call only if that step's report was lost to a cancellation
     index: number             // of the action that would fail, from 1
     action: Action
     error: BatchError

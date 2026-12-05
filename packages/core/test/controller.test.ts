@@ -1075,6 +1075,47 @@ describe("deleting", () => {
   })
 })
 
+describe("restoring a report", () => {
+  it("delivers a rejection again, at once, and discards the batch planned without it", async () => {
+    const { controller } = setup({ "a.ts": "abc\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    const lost = await until(controller.step([{ move: { file: "a.ts", line: 1, at: "zz▌z" } }]))
+    expect(lost.rejected?.error.kind).toBe("not_found")
+    controller.restore(lost)
+    const report = await until(controller.listen(), 100)
+    expect(report.waiting).toBeUndefined()
+    expect(report.rejected).toEqual(lost.rejected)
+  })
+
+  it("discards the next batch, planned without knowing of the rejection, and reports it once", async () => {
+    const { controller } = setup({ "a.ts": "abc\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    const lost = await until(controller.step([{ move: { file: "a.ts", line: 1, at: "zz▌z" } }]))
+    controller.restore(lost)
+    const report = await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }]))
+    expect(report.rejected).toEqual(lost.rejected)
+    expect(report.batches).toMatchObject([{ id: 1, status: "discarded" }])
+    const next = await until(controller.step([]))
+    expect(next.rejected).toBeUndefined()
+  })
+
+  it("shows the cursor again", async () => {
+    const { editor, controller } = setup({ "a.ts": "abc\n" })
+    await controller.start()
+    await controller.read("a.ts")
+    await until(controller.step([{ move: { file: "a.ts", line: 1, to: "line_end" } }]))
+    await until(controller.step([]))
+    editor.userEdit("a.ts", 0, 0, "x")
+    const lost = await until(controller.listen())
+    expect(lost.cursor?.lines).toEqual([{ number: 1, text: "xabc▌" }])
+    controller.restore(lost)
+    const report = await until(controller.listen())
+    expect(report.cursor).toEqual(lost.cursor)
+  })
+})
+
 describe("cancellation while rehearsing", () => {
   /** Holds the next `getText` until released, so a call can be cancelled while its batch rehearses. */
   function holdGetText(editor: ReturnType<typeof setup>["editor"]) {
