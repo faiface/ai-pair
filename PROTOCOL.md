@@ -210,6 +210,12 @@ file's name, whether it has unsaved changes, and its lines, numbered. Like a
 report's code, it says where the lines reach the end of the file, and whether
 a newline ends its last line. Does not block and does not deliver events.
 
+A long file comes in parts: a `read` returns at most 2,000 lines and about
+100,000 characters, and says where it was cut off (`next_line`), to `read` on
+from there. Only the lines returned count as shown. A line longer than 4,000
+characters is cut, with a note in brackets of how much is left out, like
+`[…1234 more characters]`; the note isn't part of the code.
+
 ## Actions
 
 ```ts
@@ -528,6 +534,13 @@ type Code = {                 // the cursor marked with ▌ in its line
   end?: { final_newline: boolean }  // when the lines reach the end of the file
 }
 ```
+
+A line longer than 500 characters is cut in a report's code, around the
+cursor if it's on it, with a note in brackets at each cut end of how much is
+left out: `[1234 more characters…] ` before, ` […1234 more characters]` after.
+Lines quoted in errors and candidates are cut the same way at 200 characters,
+candidates around the text found. The notes aren't part of the code: text for
+a span is taken from between them.
 
 ## Events
 

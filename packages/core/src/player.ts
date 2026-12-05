@@ -8,7 +8,7 @@ import { resolveSpan, resolveSpot, spanCandidates, spotCandidates, type Resoluti
 import type { Config } from "./controller"
 import type { LineIds, Sighting } from "./lines"
 import type { Change, EditorPort, Focus, PanelPort } from "./ports"
-import { fileLines, isLineStart, lineEnd, lineText, position } from "./text"
+import { clipLine, fileLines, isLineStart, lineEnd, lineText, MAX_QUOTED_LINE, position } from "./text"
 import type { Pacing } from "./timeline"
 import { planTyping, readingTime } from "./typing"
 
@@ -75,6 +75,9 @@ type Playing = {
 
 /** A report's code longer than this skips lines in the middle. */
 const MAX_CODE_LINES = 40
+
+/** A longer line of a report's code is cut, around the cursor if it's on it. */
+const MAX_CODE_LINE = 500
 
 /** Lines of context around a report's code, above and below. */
 const CONTEXT_LINES = 3
@@ -196,8 +199,9 @@ export class Player {
       file: this.displayPath(file),
       lines: numbers.map((n) => {
         const line = lines[n - 1] ?? ""
-        if (n !== at?.line) return { number: n, text: line }
-        return { number: n, text: line.slice(0, at.column - 1) + CURSOR_MARKER + line.slice(at.column - 1) }
+        if (n !== at?.line) return { number: n, text: clipLine(line, MAX_CODE_LINE) }
+        const marked = line.slice(0, at.column - 1) + CURSOR_MARKER + line.slice(at.column - 1)
+        return { number: n, text: clipLine(marked, MAX_CODE_LINE, at.column - 1) }
       }),
     }
     if (to >= last) code.end = { final_newline: finalNewline }
@@ -623,7 +627,7 @@ export class Player {
     const { knows, lines } = this.stage
     if (!knows || text === "" || knows(file, line, lines.of(file, text)[line - 1]!)) return undefined
     const candidates = find?.(text) ?? []
-    const reads = `line ${line} reads ${JSON.stringify(lineText(text, line))}`
+    const reads = `line ${line} reads ${JSON.stringify(clipLine(lineText(text, line), MAX_QUOTED_LINE))}`
     const where = !find ? "." : candidates.length > 0 ? `, and ${what} is on these lines:` : `, and ${what} isn't anywhere in the file.`
     const outcome: Outcome = {
       kind: "error",

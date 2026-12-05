@@ -9,7 +9,7 @@ import { withinFolder } from "./paths"
 import { agentPath, displayPath, Player, type Scene } from "./player"
 import type { AgentState, Change, CursorView, EditorPort, PanelPort, Ref, SharedSelection } from "./ports"
 import { followChange, rehearse, type Rehearsal } from "./rehearsal"
-import { fileLines } from "./text"
+import { clipLine, fileLines } from "./text"
 import { Timeline } from "./timeline"
 import { defaultTiming, withOverrides, type Timing, type TimingOverrides } from "./timing"
 
@@ -99,6 +99,11 @@ type Call = {
   resolve: (report: Report) => void
   reject: (error: unknown) => void
 }
+
+/** What a `read` returns at most: lines, characters, and characters of a line, which is cut beyond. */
+const MAX_READ_LINES = 2000
+const MAX_READ_CHARS = 100_000
+const MAX_READ_LINE = 4000
 
 const cancelled = () => new ToolError("cancelled", "The call was cancelled.")
 
@@ -224,16 +229,23 @@ export class Controller {
       const text = planned ?? (await this.editor.getText(path))
       const { lines, finalNewline } = fileLines(text)
       const from = Math.max(1, fromLine ?? 1)
-      const to = Math.min(lines.length, toLine ?? lines.length)
+      const until = Math.min(lines.length, toLine ?? lines.length)
+      // At least one line; lines past the limits aren't returned, so they aren't seen either.
+      let to = Math.min(from - 1, until)
+      for (let chars = 0; to < until; to++) {
+        chars += Math.min(lines[to]!.length, MAX_READ_LINE) + 1
+        if (to >= from && (to - from + 1 >= MAX_READ_LINES || chars > MAX_READ_CHARS)) break
+      }
       const numbers = Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i)
       // As the queued batches leave the file, if they edit it.
       this.saw(s, planned !== undefined ? s.queue.at(-1)!.after!.lines : s.lines, { file: path, text, lines: numbers })
       const content: FileContent = {
         file: this.displayPath(s, path),
         dirty: await this.editor.isDirty(path),
-        lines: lines.slice(from - 1, to).map((text, i) => ({ number: from + i, text })),
+        lines: lines.slice(from - 1, to).map((text, i) => ({ number: from + i, text: clipLine(text, MAX_READ_LINE) })),
       }
       if (to === lines.length) content.end = { final_newline: finalNewline }
+      else if (to < until) content.next_line = to + 1
       return content
     })()
   }

@@ -1086,6 +1086,68 @@ describe("deleting", () => {
   })
 })
 
+describe("long files and lines", () => {
+  const minified = "var a=1;".repeat(50_000) + "foo();"
+
+  it("quotes a long line around what's looked for, cut, in errors and candidates", async () => {
+    const { controller } = setup({ "m.js": minified + "\nbar();\n" })
+    await controller.start()
+    await controller.read("m.js")
+    const missing = await until(controller.step([{ move: { file: "m.js", line: 1, at: "zz▌z" } }]))
+    expect(JSON.stringify(missing).length).toBeLessThan(5000)
+    expect(missing.rejected?.error.message).toMatch(/line 1 reads "var a=1;.*\[…\d+ more characters\]"/)
+    const elsewhere = await until(controller.step([{ select: { file: "m.js", line: 2, text: "foo()" } }]))
+    expect(JSON.stringify(elsewhere).length).toBeLessThan(5000)
+    const [candidate] = elsewhere.rejected!.error.candidates!
+    expect(candidate!.line).toBe(1)
+    expect(candidate!.context).toMatch(/^\[\d+ more characters…\] .*foo\(\);$/)
+  })
+
+  it("cuts a long line of a report's code around the cursor", async () => {
+    const { controller } = setup({ "m.js": minified + "\n" })
+    await controller.start()
+    await controller.read("m.js")
+    await until(controller.step([{ move: { file: "m.js", line: 1, at: "foo(▌)" } }]))
+    const report = await until(controller.step([]))
+    const line = report.batches[0]!.code!.lines[0]!
+    expect(line.text.length).toBeLessThan(600)
+    expect(line.text).toMatch(/^\[\d+ more characters…\] .*a=1;foo\(▌\);$/)
+  })
+
+  it("reads at most so many lines, saying where to read on, and only those are seen", async () => {
+    const text = Array.from({ length: 3000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n"
+    const { controller } = setup({ "a.ts": text })
+    await controller.start()
+    const content = await controller.read("a.ts")
+    expect(content.lines).toHaveLength(2000)
+    expect(content.lines.at(-1)).toEqual({ number: 2000, text: "line 2000" })
+    expect(content.next_line).toBe(2001)
+    expect(content.end).toBeUndefined()
+    const unseen = await until(controller.step([{ move: { file: "a.ts", line: 2001, to: "line_end" } }]))
+    expect(unseen.rejected?.error.kind).toBe("line_not_seen")
+    const rest = await controller.read("a.ts", 2001)
+    expect(rest.lines).toHaveLength(1000)
+    expect(rest.next_line).toBeUndefined()
+    expect(rest.end).toEqual({ final_newline: true })
+    const limited = await controller.read("a.ts", 10, 20)
+    expect(limited.lines).toHaveLength(11)
+    expect(limited.next_line).toBeUndefined()
+  })
+
+  it("reads at most so many characters, and cuts a long line", async () => {
+    const { controller } = setup({ "a.ts": ("x".repeat(3000) + "\n").repeat(100), "m.js": minified + "\n" })
+    await controller.start()
+    const content = await controller.read("a.ts")
+    expect(content.lines).toHaveLength(33)
+    expect(content.next_line).toBe(34)
+    const long = await controller.read("m.js")
+    expect(long.lines).toHaveLength(1)
+    expect(long.lines[0]!.text).toMatch(/^var a=1;.* \[…\d+ more characters\]$/)
+    expect(long.lines[0]!.text.length).toBeLessThan(4100)
+    expect(long.end).toEqual({ final_newline: true })
+  })
+})
+
 describe("restoring a report", () => {
   it("delivers a rejection again, at once, and discards the batch planned without it", async () => {
     const { controller } = setup({ "a.ts": "abc\n" })

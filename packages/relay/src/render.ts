@@ -33,7 +33,8 @@ export function renderReport(report: Report, tool: ReportingTool): string {
 export function renderFile(content: FileContent): string {
   const header = content.dirty ? `${content.file} (with unsaved changes in the editor):` : `${content.file}:`
   if (content.lines.length === 0 && !content.end) return `${header} no lines in this range.`
-  return `${header}\n${renderLines(content.lines, endNote(content.end))}`
+  const cut = content.next_line !== undefined ? `(cut off here; \`read\` from line ${content.next_line} for more)` : undefined
+  return `${header}\n${renderLines(content.lines, endNote(content.end) ?? cut)}`
 }
 
 function renderEvent(e: Event): string {

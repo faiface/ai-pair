@@ -295,6 +295,10 @@ type_fast ";▌"
   you can `read` right after a `step` returns, and its line numbers are the
   ones your next batch starts from. It also shows the programmer's unsaved
   changes, which your own file tools don't see.
+- **Long files and lines come cut.** A `read` of a long file stops where it
+  says, to `read` on from there. A very long line, like minified code, is
+  shown cut, with a note in brackets of how much is left out at each cut end:
+  the note isn't code, so never copy it into a spot or span.
 - **Moves on your cursor's line need no `line`**: `{ to: "line_end" }`, or
   a spot on it. That's how you step past a close you've just typed on your
   cursor's line, even a line your batch made. A close on another line, like

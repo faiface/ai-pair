@@ -222,6 +222,8 @@ export type FileContent = {
   lines: { number: number; text: string }[]
   /** Present when the lines reach the end of the file: whether a newline ends its last line. */
   end?: { final_newline: boolean }
+  /** Present when the lines were cut off, before `to_line` or the end of the file: where to read on from. */
+  next_line?: number
 }
 
 export type ToolErrorCode = "no_session" | "session_active" | "no_editor" | "cancelled" | "invalid_arguments"
